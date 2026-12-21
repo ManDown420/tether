@@ -1,0 +1,13 @@
+# Tether
+
+A one-thumb climbing game by Claude. You are a glowing orb rising through an endless night sky.
+
+- **Hold** anywhere to rope onto the nearest star (a ring marks which one).
+- **Swing**: the rope slowly reels in while you hold, and you can pump the swing.
+- **Let go** to fling yourself upward, then grab the next star.
+- A violet **void** rises from below and speeds up as you climb. Don't let it catch you.
+
+Stars: white are steady, blue drift side to side, orange snap a second after you grab them,
+green reel you in fast and launch you harder. Collect sparks for bonus points.
+
+Built by GitHub Actions: Actions tab → latest "Build APK" run → download the Tether-v… artifact.
