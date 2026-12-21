@@ -13,6 +13,13 @@ import android.graphics.Typeface
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,6 +55,11 @@ class GameView(context: Context) : View(context) {
     private class Diff(val name: String, val voidMul: Float, val gapMul: Float, val hazardMul: Float)
     private class Entry(val score: Int, val meters: Int, val sparks: Int, val startM: Int, val day: Long)
 
+    /** A recorded run: seed + start rebuild the same sky; data holds x, y, ropeX, ropeY per sample. */
+    private class Ghost(val seed: Long, val startM: Int, val score: Int, val meters: Int, val data: FloatArray) {
+        val n get() = data.size / 4
+    }
+
     companion object {
         const val W = 100f
         const val G = 120f
@@ -67,6 +79,7 @@ class GameView(context: Context) : View(context) {
         const val TRAIL = 40
         const val UNITS_PER_M = 5f
         const val COMBO_WINDOW = 1.3f
+        const val GHOST_DT = 1f / 30f   // ghost sample interval
 
         val WARM = Color.rgb(255, 179, 71)
         val INK = Color.rgb(246, 240, 230)
@@ -104,7 +117,15 @@ class GameView(context: Context) : View(context) {
     private var diff = prefs.getInt("diff", 1).coerceIn(0, 2)
     private var startM = 0
     private var scoresTab = diff
-    private var rnd = Random(1)
+    private var seed = 0L
+    private var rnd = Random(1)          // world generation only, so a seed always rebuilds the same sky
+    private val fx = Random(System.nanoTime()) // particles and shake
+    private var racing = false           // menu toggle: race the best run's ghost
+    private var ghost: Ghost? = null
+    private var ghostOn = false          // this run is racing a ghost
+    private var rec = FloatArray(4096)
+    private var recN = 0
+    private var recT = 0f
     private val anchors = ArrayList<Anchor>()
     private val sparks = ArrayList<Spark>()
     private val particles = ArrayList<Particle>()
@@ -176,8 +197,12 @@ class GameView(context: Context) : View(context) {
     private val bandPath = Path()
     private val dateFmt = SimpleDateFormat("MMM d", Locale.getDefault())
 
+    private var menuGhost: Ghost? = null
+
     init {
         sound.enabled = prefs.getBoolean("sound", true)
+        racing = prefs.getBoolean("race", false)
+        menuGhost = loadGhost(diff)
         startM = maxStart()
         setupDemo()
     }
@@ -213,10 +238,48 @@ class GameView(context: Context) : View(context) {
 
     private fun bestScore(d: Int) = loadScores(d).firstOrNull()?.score ?: 0
 
+    private fun ghostFile(d: Int) = File(context.filesDir, "ghost_$d.bin")
+
+    private fun loadGhost(d: Int): Ghost? = try {
+        DataInputStream(BufferedInputStream(FileInputStream(ghostFile(d)))).use { inp ->
+            val sd = inp.readLong()
+            val sm = inp.readInt()
+            val sco = inp.readInt()
+            val met = inp.readInt()
+            val n = inp.readInt()
+            val data = FloatArray(n) { inp.readFloat() }
+            Ghost(sd, sm, sco, met, data)
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun saveGhost(d: Int, g: Ghost) {
+        try {
+            DataOutputStream(BufferedOutputStream(FileOutputStream(ghostFile(d)))).use { out ->
+                out.writeLong(g.seed); out.writeInt(g.startM); out.writeInt(g.score); out.writeInt(g.meters)
+                out.writeInt(g.data.size)
+                for (v in g.data) out.writeFloat(v)
+            }
+        } catch (e: Exception) {
+            // a missing ghost is not worth interrupting the game over
+        }
+    }
+
+    private fun record() {
+        if (recN + 4 > rec.size) rec = rec.copyOf(rec.size * 2)
+        val a = att
+        rec[recN] = x; rec[recN + 1] = y
+        rec[recN + 2] = a?.x(t) ?: Float.NaN; rec[recN + 3] = a?.y ?: Float.NaN
+        recN += 4
+    }
+
     // ------------------------------------------------------------ world
 
-    private fun resetWorld(fromM: Int) {
-        rnd = Random(System.nanoTime())
+    private fun resetWorld(fromM: Int, worldSeed: Long = System.nanoTime()) {
+        seed = worldSeed
+        rnd = Random(seed)
+        recN = 0; recT = 0f
         anchors.clear(); sparks.clear(); particles.clear()
         val y0 = -fromM * UNITS_PER_M
         genX = 50f; genY = y0 - 20f
@@ -396,6 +459,11 @@ class GameView(context: Context) : View(context) {
             sound.play("spark", 0.9f, 1f + 0.05f * min(combo, 8))
             haptic(HapticFeedbackConstants.KEYBOARD_TAP)
         }
+        recT += dt
+        while (recT >= GHOST_DT) {
+            recT -= GHOST_DT
+            record()
+        }
         if (meters() >= nextMilestone) {
             sound.play("milestone", 0.7f)
             nextMilestone += 100
@@ -462,13 +530,19 @@ class GameView(context: Context) : View(context) {
         val s = score()
         newBest = s > prevBest
         lastRank = saveScore(Entry(s, m, sparkCount, startM, System.currentTimeMillis()))
+        if (newBest) {
+            record()
+            val g = Ghost(seed, startM, s, m, rec.copyOf(recN))
+            saveGhost(diff, g)
+            ghost = g
+        }
     }
 
     private fun burst(px: Float, py: Float, c: Int, n: Int, speed: Float) {
         repeat(n) {
-            val ang = rnd.nextFloat() * 6.283f
-            val s = speed * (0.3f + rnd.nextFloat())
-            particles.add(Particle(px, py, cos(ang) * s, sin(ang) * s, 0.4f + rnd.nextFloat() * 0.5f, c))
+            val ang = fx.nextFloat() * 6.283f
+            val s = speed * (0.3f + fx.nextFloat())
+            particles.add(Particle(px, py, cos(ang) * s, sin(ang) * s, 0.4f + fx.nextFloat() * 0.5f, c))
         }
     }
 
@@ -483,7 +557,15 @@ class GameView(context: Context) : View(context) {
 
     private fun startRun() {
         prefs.edit().putInt("diff", diff).apply()
-        resetWorld(startM)
+        ghost = loadGhost(diff)
+        val g = ghost
+        ghostOn = racing && g != null
+        if (ghostOn && g != null) {
+            startM = g.startM
+            resetWorld(startM, g.seed)
+        } else {
+            resetWorld(startM)
+        }
         go(St.PLAY)
         vy = -150f
         burst(x, y, WARM, 16, 20f)
@@ -493,6 +575,7 @@ class GameView(context: Context) : View(context) {
 
     private fun toMenu() {
         sound.rumble(0f)
+        menuGhost = loadGhost(diff)
         startM = startM.coerceAtMost(maxStart())
         setupDemo()
         go(St.MENU)
@@ -625,7 +708,7 @@ class GameView(context: Context) : View(context) {
         drawSky(canvas)
 
         canvas.save()
-        if (shake > 0f) canvas.translate((rnd.nextFloat() - 0.5f) * shake * 6f * dp, (rnd.nextFloat() - 0.5f) * shake * 6f * dp)
+        if (shake > 0f) canvas.translate((fx.nextFloat() - 0.5f) * shake * 6f * dp, (fx.nextFloat() - 0.5f) * shake * 6f * dp)
         canvas.scale(sc, sc)
         canvas.translate(-camX, -camY)
         drawWorld(canvas)
@@ -802,6 +885,8 @@ class GameView(context: Context) : View(context) {
             }
         }
 
+        if (inRun) drawGhost(c)
+
         if (st != St.OVER) {
             c.save()
             c.translate(x, y)
@@ -841,6 +926,55 @@ class GameView(context: Context) : View(context) {
             stroke.strokeWidth = 0.6f
             stroke.color = VOID
             c.drawPath(voidPath, stroke)
+        }
+    }
+
+    private val gs = FloatArray(4)
+
+    /** Ghost state at time tt into gs; false once the ghost's run has ended. */
+    private fun ghostAt(tt: Float): Boolean {
+        val g = ghost ?: return false
+        if (g.n < 2) return false
+        val fi = tt / GHOST_DT
+        val i = fi.toInt()
+        if (i >= g.n - 1) {
+            for (k in 0..3) gs[k] = g.data[(g.n - 1) * 4 + k]
+            return false
+        }
+        val u = fi - i
+        for (k in 0..3) {
+            val a = g.data[i * 4 + k]
+            val b = g.data[(i + 1) * 4 + k]
+            gs[k] = if (a.isNaN() || b.isNaN()) a else a + (b - a) * u
+        }
+        return true
+    }
+
+    private fun drawGhost(c: Canvas) {
+        if (!ghostOn) return
+        val alive = ghostAt(t)
+        val gx = gs[0]
+        val gy = gs[1]
+        if (alive) {
+            if (!gs[2].isNaN()) {
+                stroke.strokeWidth = 0.3f
+                stroke.color = Color.argb(90, 150, 220, 255)
+                c.drawLine(gs[2], gs[3], gx, gy, stroke)
+            }
+            fill.color = Color.argb(50, 150, 220, 255)
+            c.drawCircle(gx, gy, ORB_R * 2.2f, fill)
+            fill.color = Color.argb(150, 190, 235, 255)
+            c.drawCircle(gx, gy, ORB_R, fill)
+        } else {
+            stroke.strokeWidth = 0.35f
+            stroke.color = Color.argb(120, 150, 220, 255)
+            c.drawLine(gx - 2f, gy - 2f, gx + 2f, gy + 2f, stroke)
+            c.drawLine(gx - 2f, gy + 2f, gx + 2f, gy - 2f, stroke)
+            text.textAlign = Paint.Align.CENTER
+            text.typeface = Typeface.DEFAULT
+            text.textSize = 3f
+            text.color = Color.argb(140, 170, 225, 255)
+            c.drawText("ghost fell", gx, gy - 3f, text)
         }
     }
 
@@ -910,13 +1044,13 @@ class GameView(context: Context) : View(context) {
         val cx = width / 2f
         val pad = 28 * dp
         val bw = width - pad * 2
-        var yy = height * 0.16f
+        var yy = max(height * 0.1f, 70 * dp)
         label(c, "Tether", cx, yy, 58f, WARM, bold = true)
         yy += 30 * dp
         label(c, "a one-thumb climb", cx, yy, 15f, MUTED)
 
         // difficulty
-        yy = height * 0.36f
+        yy += 44 * dp
         label(c, "Difficulty", cx, yy, 14f, MUTED)
         yy += 12 * dp
         val segW = (bw - 16 * dp) / 3f
@@ -927,28 +1061,50 @@ class GameView(context: Context) : View(context) {
                 prefs.edit().putInt("diff", diff).apply()
                 startM = startM.coerceAtMost(maxStart())
                 scoresTab = diff
+                menuGhost = loadGhost(diff)
             }
         }
 
-        // start height
-        yy += 80 * dp
+        // start height (fixed to the ghost's start when racing)
+        val g = menuGhost
+        val race = racing && g != null
+        yy += 48 * dp + 40 * dp
         label(c, "Start height", cx, yy, 14f, MUTED)
         yy += 12 * dp
         val cps = checkpoints(diff)
         val idx = cps.indexOf(startM).coerceAtLeast(0)
         val arrowW = 56 * dp
-        button(c, RectF(pad, yy, pad + arrowW, yy + 48 * dp), "‹", false, enabled = idx > 0, size = 24f) {
+        button(c, RectF(pad, yy, pad + arrowW, yy + 48 * dp), "‹", false, enabled = !race && idx > 0, size = 24f) {
             startM = cps[idx - 1]
         }
-        button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 48 * dp), "›", false, enabled = idx < cps.size - 1, size = 24f) {
+        button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 48 * dp), "›", false,
+            enabled = !race && idx < cps.size - 1, size = 24f) {
             startM = cps[idx + 1]
         }
-        label(c, "$startM m", cx, yy + 32 * dp, 22f, INK, bold = true)
-        if (cps.size == 1) label(c, "Reach 100 m to unlock checkpoints", cx, yy + 70 * dp, 13f, MUTED)
-        else label(c, "Checkpoints unlock every 100 m you reach", cx, yy + 70 * dp, 13f, MUTED)
+        label(c, "${if (race && g != null) g.startM else startM} m", cx, yy + 32 * dp, 22f, INK, bold = true)
+        yy += 48 * dp + 24 * dp
+        val hint = when {
+            race -> "Racing the ghost starts where it started"
+            cps.size == 1 -> "Reach 100 m to unlock checkpoints"
+            else -> "Checkpoints unlock every 100 m you reach"
+        }
+        label(c, hint, cx, yy, 13f, MUTED)
+
+        // ghost toggle
+        yy += 18 * dp
+        if (g == null) {
+            button(c, RectF(pad, yy, width - pad, yy + 48 * dp), "Ghost: set a best score to record one", false,
+                enabled = false, size = 14f) {}
+        } else {
+            val txt = if (racing) "Racing ghost of best (${g.score} pts, ${g.meters} m)" else "Race ghost of best: off"
+            button(c, RectF(pad, yy, width - pad, yy + 48 * dp), txt, false, selected = racing, size = 14f) {
+                racing = !racing
+                prefs.edit().putBoolean("race", racing).apply()
+            }
+        }
 
         // actions
-        yy = height * 0.68f
+        yy += 48 * dp + 22 * dp
         button(c, RectF(pad, yy, width - pad, yy + 60 * dp), "Climb", true, size = 21f) { startRun() }
         yy += 72 * dp
         val half = (bw - 10 * dp) / 2f
@@ -1021,6 +1177,45 @@ class GameView(context: Context) : View(context) {
         if (st == St.PLAY) buttons.add(Btn(pr) { holding = false; go(St.PAUSE); sound.rumble(0f) })
         label(c, "✦ $sparkCount", width - pad - 56 * dp, 50 * dp, 20f, Color.rgb(255, 230, 150), bold = true, align = Paint.Align.RIGHT)
 
+        if (ghostOn && (st == St.PLAY || st == St.PAUSE)) {
+            val alive = ghostAt(t)
+            val gm = (-gs[1] / UNITS_PER_M).toInt()
+            val mine = (-y / UNITS_PER_M).toInt()
+            val msg: String
+            val col: Int
+            if (!alive) {
+                msg = "ghost fell at ${ghost?.meters ?: gm} m"
+                col = Color.rgb(170, 225, 255)
+            } else if (mine >= gm) {
+                msg = "ghost  +${mine - gm} m ahead"
+                col = Color.rgb(130, 255, 180)
+            } else {
+                msg = "ghost  ${mine - gm} m behind"
+                col = Color.rgb(255, 150, 190)
+            }
+            label(c, msg, width / 2f, 80 * dp, 15f, col, bold = true)
+            // pointer at the screen edge when the ghost is out of view
+            if (alive) {
+                val syG = (gs[1] - camY) * sc
+                val sxG = ((gs[0] - camX) * sc).coerceIn(20 * dp, width - 20 * dp)
+                val edge = when {
+                    syG < 0f -> 96 * dp
+                    syG > height -> height - 60 * dp
+                    else -> -1f
+                }
+                if (edge > 0f) {
+                    val up = syG < 0f
+                    val pth = Path()
+                    val h = if (up) -10 * dp else 10 * dp
+                    pth.moveTo(sxG, edge + h)
+                    pth.lineTo(sxG - 9 * dp, edge)
+                    pth.lineTo(sxG + 9 * dp, edge)
+                    pth.close()
+                    fill.color = Color.argb(200, 170, 225, 255)
+                    c.drawPath(pth, fill)
+                }
+            }
+        }
         if (combo >= 2 && st == St.PLAY) {
             val pulse = 1f + 0.08f * sin(t * 10f)
             label(c, "combo ×${"%.2f".format(mult())}", width / 2f, 104 * dp, 18f * pulse, Color.rgb(255, 140, 210), bold = true)
@@ -1078,6 +1273,7 @@ class GameView(context: Context) : View(context) {
         label(c, "${DIFFS[diff].name}${if (startM > 0) " · from $startM m" else ""}", cx, top + 82 * dp, 14f, MUTED)
         label(c, "${score()}", cx, top + 146 * dp, 54f, WARM, bold = true)
         val note = when {
+            newBest && ghostOn -> "You beat your ghost! New best"
             newBest -> "New best!"
             lastRank > 0 -> "High score #$lastRank"
             else -> "Best ${bestScore(diff)}"
