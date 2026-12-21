@@ -24,6 +24,8 @@ create index if not exists scores_recent on public.scores (created_at);
 create index if not exists scores_nick on public.scores (nickname, created_at);
 
 -- Row level security: anyone may read; nobody may write directly.
+grant usage on schema public to anon, authenticated;
+grant select on public.scores to anon, authenticated;
 alter table public.scores enable row level security;
 drop policy if exists "anyone can read scores" on public.scores;
 create policy "anyone can read scores" on public.scores
