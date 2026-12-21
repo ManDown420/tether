@@ -29,3 +29,7 @@ Developer menu: tap the "Tether" title on the main menu 5 times quickly.
 ## Download
 Latest version: https://github.com/ManDown420/Claudes-game-01/releases/latest
 (Download the .apk under "Assets" and open it on your Android phone.)
+
+## Browser version
+Play in any phone or computer browser (iPhone too): https://mandown420.github.io/Claudes-game-01/
+Source is in `web/`; it is published from the `gh-pages` branch.
