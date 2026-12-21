@@ -9,7 +9,15 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.app.AlertDialog
 import android.graphics.Typeface
+import android.text.InputFilter
+import android.util.Base64
+import android.widget.EditText
+import org.json.JSONArray
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -269,6 +277,29 @@ class GameView(context: Context) : View(context) {
     private var trailHead = 0
 
     private var tut = if (prefs.getBoolean("tutDone", false)) 3 else 0
+
+    // ---- community leaderboard ----
+    private class Row(
+        val id: Long, val nickname: String, val platform: String, val score: Int,
+        val meters: Int, val dev: Boolean, val hasGhost: Boolean,
+    )
+    private class PendingPost(val s: Int, val m: Int, val dur: Float)
+    private var nickname = prefs.getString("nick", "") ?: ""
+    private var postScores = prefs.getBoolean("post", true)
+    private var devUsed = prefs.getBoolean("devUsed", false)
+    private var postMsg = ""
+    private var postColor = MUTED
+    private var pendingPost: PendingPost? = null
+    private var pendingGhost: Ghost? = null
+    private var raceName = ""
+    private var scoresView = 0          // 0 mine, 1 community
+    private var commRange = 2           // 0 today, 1 week, 2 all-time
+    private var commKey = ""
+    private var commList: List<Row> = emptyList()
+    private var commLoading = false
+    private var commError = ""
+    private var commSel = -1
+    private var devNote = ""
     private var tutT = 0f
 
     private val stars = FloatArray(200 * 3).also {
@@ -361,6 +392,132 @@ class GameView(context: Context) : View(context) {
         rec[recN] = x; rec[recN + 1] = y
         rec[recN + 2] = a?.x(t) ?: Float.NaN; rec[recN + 3] = a?.y ?: Float.NaN
         recN += 4
+    }
+
+    // ------------------------------------------------------------ community leaderboard
+
+    private val nickRe = Regex("^[A-Za-z0-9 _.-]{2,16}$")
+
+    private fun floatsToB64(f: FloatArray): String {
+        val bb = ByteBuffer.allocate(f.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (v in f) bb.putFloat(v)
+        return Base64.encodeToString(bb.array(), Base64.NO_WRAP)
+    }
+
+    private fun b64ToFloats(s: String): FloatArray {
+        val bb = ByteBuffer.wrap(Base64.decode(s, Base64.DEFAULT)).order(ByteOrder.LITTLE_ENDIAN)
+        return FloatArray(bb.remaining() / 4) { bb.float }
+    }
+
+    private fun askNick(then: () -> Unit) {
+        val input = EditText(context).apply {
+            setText(nickname)
+            filters = arrayOf(InputFilter.LengthFilter(16))
+            setSingleLine()
+        }
+        AlertDialog.Builder(context)
+            .setTitle("Community nickname")
+            .setMessage("2-16 letters, numbers, spaces, dots, dashes or underscores")
+            .setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val v = input.text.toString().trim()
+                if (nickRe.matches(v)) {
+                    nickname = v
+                    prefs.edit().putString("nick", v).apply()
+                    then()
+                } else {
+                    postMsg = "That nickname won't work"; postColor = Color.rgb(255, 150, 150)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun sinceFor(r: Int): String {
+        if (r == 2) return "-infinity"
+        val cal = java.util.Calendar.getInstance()
+        if (r == 0) {
+            cal.set(java.util.Calendar.HOUR_OF_DAY, 0); cal.set(java.util.Calendar.MINUTE, 0)
+            cal.set(java.util.Calendar.SECOND, 0); cal.set(java.util.Calendar.MILLISECOND, 0)
+        } else {
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -7)
+        }
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
+        return fmt.format(cal.time)
+    }
+
+    private fun fetchBoard(force: Boolean) {
+        val k = "${if (ascent) "ascent" else "classic"}_${scoresTab}_$commRange"
+        if (!force && commKey == k) return
+        commKey = k; commList = emptyList(); commLoading = true; commError = ""; commSel = -1
+        val body = JSONObject()
+            .put("p_mode", if (ascent) "ascent" else "classic")
+            .put("p_difficulty", scoresTab)
+            .put("p_since", sinceFor(commRange))
+            .put("p_limit", 50)
+        Net.request("rpc/get_board", body.toString()) { res, err ->
+            if (commKey != k) return@request
+            commLoading = false
+            if (err != null) { commError = err; return@request }
+            try {
+                val arr = JSONArray(res ?: "[]")
+                commList = List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    Row(o.getLong("id"), o.getString("nickname"), o.getString("platform"), o.getInt("score"),
+                        o.getInt("meters"), o.optBoolean("dev_tools"), o.optBoolean("has_ghost"))
+                }
+            } catch (e: Exception) {
+                commError = "Unexpected reply from server"
+            }
+        }
+    }
+
+    private fun submitRun(s: Int, m: Int, dur: Float, interactive: Boolean) {
+        pendingPost = null
+        if (!postScores || startM != 0) return
+        val pk = "postedBest_${if (ascent) "a" else "c"}_$diff"
+        val prev = prefs.getInt(pk, 0)
+        if (s <= prev) { postMsg = "Community: your posted best is $prev"; postColor = MUTED; return }
+        if (nickname.isEmpty()) {
+            pendingPost = PendingPost(s, m, dur)
+            if (interactive) askNick { submitRun(s, m, dur, true) }
+            else { postMsg = "Tap Post score to join the community board"; postColor = SHARD_C }
+            return
+        }
+        postMsg = "Posting to community board…"; postColor = MUTED
+        val ghostB64: Any = if (recN <= 100000) floatsToB64(rec.copyOf(recN)) else JSONObject.NULL
+        val body = JSONObject()
+            .put("p_nickname", nickname).put("p_mode", if (ascent) "ascent" else "classic")
+            .put("p_difficulty", diff).put("p_platform", "android")
+            .put("p_score", s).put("p_meters", m).put("p_sparks", sparkCount).put("p_best_combo", bestCombo)
+            .put("p_duration_s", max(0.1f, dur).toDouble()).put("p_seed", seed).put("p_version", version)
+            .put("p_dev_tools", ascent && devUsed).put("p_ghost", ghostB64)
+        Net.request("rpc/submit_score", body.toString()) { _, err ->
+            if (err == null) {
+                prefs.edit().putInt(pk, s).apply()
+                postMsg = "Posted to the community board as $nickname"; postColor = SHARD_C
+                commKey = ""
+            } else {
+                postMsg = "Couldn't post: $err"; postColor = Color.rgb(255, 150, 150)
+            }
+        }
+    }
+
+    private fun raceCommunity(row: Row) {
+        devNote = "Downloading ghost…"
+        Net.request("scores?id=eq.${row.id}&select=ghost,seed", null) { res, err ->
+            if (err != null) { devNote = "Couldn't download ghost: $err"; return@request }
+            try {
+                val o = JSONArray(res ?: "[]").getJSONObject(0)
+                val data = b64ToFloats(o.getString("ghost"))
+                pendingGhost = Ghost(o.getLong("seed"), 0, row.score, row.meters, data)
+                raceName = row.nickname
+                devNote = ""
+                startRun()
+            } catch (e: Exception) {
+                devNote = "That run has no ghost"
+            }
+        }
     }
 
     // ------------------------------------------------------------ skills
@@ -795,6 +952,8 @@ class GameView(context: Context) : View(context) {
             saveGhost(diff, g)
             ghost = g
         }
+        postMsg = ""
+        submitRun(s, m, t, false)
     }
 
     private fun burst(px: Float, py: Float, c: Int, n: Int, speed: Float) {
@@ -817,14 +976,24 @@ class GameView(context: Context) : View(context) {
     private fun startRun() {
         prefs.edit().putInt("diff", diff).putBoolean("ascent", ascent).apply()
         maxAtStart = maxReached(diff)
-        ghost = loadGhost(diff)
-        val g = ghost
-        ghostOn = racing && g != null
-        if (ghostOn && g != null) {
-            startM = g.startM
-            resetWorld(startM, g.seed)
+        val pg = pendingGhost
+        if (pg != null) {
+            pendingGhost = null
+            ghost = pg
+            ghostOn = true
+            startM = 0
+            resetWorld(0, pg.seed)
         } else {
-            resetWorld(startM)
+            raceName = ""
+            ghost = loadGhost(diff)
+            val g = ghost
+            ghostOn = racing && g != null
+            if (ghostOn && g != null) {
+                startM = g.startM
+                resetWorld(startM, g.seed)
+            } else {
+                resetWorld(startM)
+            }
         }
         go(St.PLAY)
         vy = -150f
@@ -1601,16 +1770,19 @@ class GameView(context: Context) : View(context) {
             button(c, RectF(pad, yy, width - pad, yy + bh), s, false, selected = sel, size = 14f, action = a)
             yy += bh + gap
         }
-        row("+1 skill point", { addSp(1) }, "+10 skill points", { addSp(10) })
-        row("Remove all SP", { addSp(-sp) }, "Max all skills", { for (s in SKILLS) setRank(s.id, s.max) })
+        val used = { devUsed = true; prefs.edit().putBoolean("devUsed", true).apply() }
+        row("+1 skill point", { used(); addSp(1) }, "+10 skill points", { used(); addSp(10) })
+        row("Remove all SP", { addSp(-sp) }, "Max all skills", { used(); for (s in SKILLS) setRank(s.id, s.max) })
         wide("Reset all skills (no refund)") { for (s in SKILLS) setRank(s.id, 0) }
         wide(if (devFree) "Free upgrades: ON" else "Free upgrades: off", devFree) {
             devFree = !devFree
+            if (devFree) used()
             prefs.edit().putBoolean("dev_free", devFree).apply()
         }
         val puName = if (devStartPu == 0) "none" else PU_NAMES[PU_COMET + devStartPu - 1]
         wide("Start Ascent runs with: $puName", devStartPu > 0) {
             devStartPu = (devStartPu + 1) % 5
+            if (devStartPu > 0) used()
             prefs.edit().putInt("dev_pu", devStartPu).apply()
         }
         val modeName = if (ascent) "Ascent" else "Classic"
@@ -1627,52 +1799,137 @@ class GameView(context: Context) : View(context) {
             tut = 0
             prefs.edit().putBoolean("tutDone", false).apply()
         }
+        row("Test leaderboard", {
+            devNote = "Testing…"
+            val body = JSONObject().put("p_mode", "classic").put("p_difficulty", 1).put("p_limit", 1)
+            Net.request("rpc/get_board", body.toString()) { res, err ->
+                devNote = if (err != null) "Leaderboard error: $err"
+                else "Leaderboard OK (${if ((res ?: "[]").trim() == "[]") "no scores yet" else "has scores"})"
+            }
+        }, "Reset Ascent + dev flag", {
+            for (s in SKILLS) setRank(s.id, 0)
+            addSp(-sp)
+            devFree = false; devStartPu = 0; devUsed = false
+            prefs.edit().putBoolean("dev_free", false).putInt("dev_pu", 0).putBoolean("devUsed", false).apply()
+            devNote = "Ascent progress reset; scores no longer marked as dev"
+        })
+        if (devNote.isNotEmpty()) label(c, devNote, width / 2f, yy + 14 * dp, 13f, SHARD_C)
         button(c, RectF(pad, height - 72 * dp, width - pad, height - 24 * dp), "Back", true) { toMenu() }
     }
 
     private fun drawScores(c: Canvas) {
         dim(c, 120)
         val pad = 20 * dp
-        panel(c, pad, height * 0.08f, width - pad, height - 24 * dp)
         val cx = width / 2f
-        var yy = height * 0.08f + 48 * dp
-        label(c, "High scores", cx, yy, 28f, WARM, bold = true)
-        yy += 20 * dp
+        panel(c, pad, height * 0.06f, width - pad, height - 20 * dp)
+        var yy = height * 0.06f + 44 * dp
+        label(c, "High scores", cx, yy, 26f, WARM, bold = true)
+        yy += 18 * dp
         label(c, if (ascent) "Ascent mode" else "Classic mode", cx, yy, 13f, MUTED)
-        yy += 12 * dp
+        yy += 10 * dp
         val inner = width - pad * 4
+        val half = (inner - 8 * dp) / 2f
+        button(c, RectF(pad * 2, yy, pad * 2 + half, yy + 38 * dp), "Mine", false, selected = scoresView == 0, size = 14f) { scoresView = 0 }
+        button(c, RectF(pad * 2 + half + 8 * dp, yy, pad * 2 + inner, yy + 38 * dp), "Community", false,
+            selected = scoresView == 1, size = 14f) { scoresView = 1; fetchBoard(false) }
+        yy += 46 * dp
         val segW = (inner - 16 * dp) / 3f
         for (i in 0..2) {
             val l = pad * 2 + i * (segW + 8 * dp)
-            button(c, RectF(l, yy, l + segW, yy + 44 * dp), DIFFS[i].name, false, selected = i == scoresTab, size = 15f) {
+            button(c, RectF(l, yy, l + segW, yy + 38 * dp), DIFFS[i].name, false, selected = i == scoresTab, size = 14f) {
                 scoresTab = i
+                if (scoresView == 1) fetchBoard(false)
             }
         }
-        yy += 76 * dp
-        val list = loadScores(scoresTab)
+        yy += 46 * dp
         val lx = pad * 2
         val rx = width - pad * 2
-        if (list.isEmpty()) {
-            label(c, "No climbs yet on ${DIFFS[scoresTab].name}", cx, yy + 20 * dp, 16f, MUTED)
+        val bottomBtns = height - 20 * dp - 70 * dp
+        if (scoresView == 1) {
+            val names = arrayOf("Today", "This week", "All-time")
+            for (i in 0..2) {
+                val l = pad * 2 + i * (segW + 8 * dp)
+                button(c, RectF(l, yy, l + segW, yy + 34 * dp), names[i], false, selected = i == commRange, size = 13f) {
+                    commRange = i
+                    fetchBoard(false)
+                }
+            }
+            yy += 62 * dp
+            fetchBoard(false)
+            when {
+                commLoading -> label(c, "Loading…", cx, yy + 10 * dp, 15f, MUTED)
+                commError.isNotEmpty() -> {
+                    label(c, "Couldn't load the board:", cx, yy + 10 * dp, 14f, Color.rgb(255, 150, 150))
+                    label(c, commError.take(48), cx, yy + 32 * dp, 12f, MUTED)
+                }
+                commList.isEmpty() -> label(c, "No scores here yet. Be the first!", cx, yy + 10 * dp, 15f, MUTED)
+                else -> {
+                    val rowH = 32 * dp
+                    val maxRows = max(1, ((bottomBtns - 60 * dp - yy) / rowH).toInt())
+                    for ((i, e) in commList.take(maxRows).withIndex()) {
+                        val ry = yy + i * rowH
+                        if (i == commSel) {
+                            fill.color = Color.argb(46, 255, 179, 71)
+                            c.drawRoundRect(lx - 8 * dp, ry - 21 * dp, rx + 8 * dp, ry - 21 * dp + rowH - 2 * dp, 10 * dp, 10 * dp, fill)
+                        }
+                        val mine = e.nickname == nickname
+                        val col = if (i == 0) WARM else if (mine) SHARD_C else INK
+                        label(c, "${i + 1}", lx, ry, 14f, col, bold = i == 0, align = Paint.Align.LEFT)
+                        label(c, e.nickname + if (e.dev) " (dev)" else "", lx + 28 * dp, ry, 15f, col, bold = true, align = Paint.Align.LEFT)
+                        label(c, "${e.meters} m · ${if (e.platform == "android") "app" else "web"}", rx - 64 * dp, ry, 12f, MUTED, align = Paint.Align.RIGHT)
+                        label(c, "${e.score}", rx, ry, 16f, col, bold = true, align = Paint.Align.RIGHT)
+                        val idx = i
+                        buttons.add(Btn(RectF(lx - 8 * dp, ry - 22 * dp, rx + 8 * dp, ry - 22 * dp + rowH)) { commSel = idx })
+                    }
+                    val sel = commList.getOrNull(commSel)
+                    if (sel != null) {
+                        val can = sel.hasGhost && sel.platform == "android"
+                        val txt = when {
+                            can -> "Race ${sel.nickname}'s ghost"
+                            sel.hasGhost -> "Ghost is from the web version"
+                            else -> "No ghost saved for this run"
+                        }
+                        button(c, RectF(pad * 2, bottomBtns - 52 * dp, pad * 2 + inner, bottomBtns - 8 * dp), txt, can,
+                            enabled = can, size = 15f) { raceCommunity(sel) }
+                    }
+                }
+            }
+            if (devNote.isNotEmpty()) label(c, devNote, cx, bottomBtns - 62 * dp, 12f, SHARD_C)
+            label(c, if (nickname.isNotEmpty()) "You post as $nickname${if (postScores) "" else " (posting off)"}"
+                else "You'll pick a nickname when you first post", cx, bottomBtns - 2 * dp, 12f, MUTED)
         } else {
-            label(c, "#", lx, yy, 12f, MUTED, align = Paint.Align.LEFT)
-            label(c, "score", lx + 34 * dp, yy, 12f, MUTED, align = Paint.Align.LEFT)
-            label(c, "height · sparks", cx + 20 * dp, yy, 12f, MUTED)
-            label(c, "date", rx, yy, 12f, MUTED, align = Paint.Align.RIGHT)
-            yy += 30 * dp
-            val rowH = min(42 * dp, (height * 0.58f) / 10f)
-            for ((i, e) in list.withIndex()) {
-                val col = if (i == 0) WARM else INK
-                label(c, "${i + 1}", lx, yy, 16f, col, bold = i == 0, align = Paint.Align.LEFT)
-                label(c, "${e.score}", lx + 34 * dp, yy, 18f, col, bold = true, align = Paint.Align.LEFT)
-                val from = if (e.startM > 0) " (from ${e.startM})" else ""
-                label(c, "${e.meters} m$from · ✦${e.sparks}", cx + 20 * dp, yy, 13f, MUTED)
-                label(c, dateFmt.format(Date(e.day)), rx, yy, 13f, MUTED, align = Paint.Align.RIGHT)
-                yy += rowH
+            yy += 20 * dp
+            val list = loadScores(scoresTab)
+            if (list.isEmpty()) {
+                label(c, "No climbs yet on ${DIFFS[scoresTab].name}", cx, yy + 20 * dp, 16f, MUTED)
+            } else {
+                label(c, "#", lx, yy, 12f, MUTED, align = Paint.Align.LEFT)
+                label(c, "score", lx + 34 * dp, yy, 12f, MUTED, align = Paint.Align.LEFT)
+                label(c, "height · sparks", cx + 20 * dp, yy, 12f, MUTED)
+                label(c, "date", rx, yy, 12f, MUTED, align = Paint.Align.RIGHT)
+                yy += 30 * dp
+                val rowH = min(40 * dp, (bottomBtns - yy - 10 * dp) / 10f)
+                for ((i, e) in list.withIndex()) {
+                    val col = if (i == 0) WARM else INK
+                    label(c, "${i + 1}", lx, yy, 16f, col, bold = i == 0, align = Paint.Align.LEFT)
+                    label(c, "${e.score}", lx + 34 * dp, yy, 18f, col, bold = true, align = Paint.Align.LEFT)
+                    val from = if (e.startM > 0) " (from ${e.startM})" else ""
+                    label(c, "${e.meters} m$from · ✦${e.sparks}", cx + 20 * dp, yy, 13f, MUTED)
+                    label(c, dateFmt.format(Date(e.day)), rx, yy, 13f, MUTED, align = Paint.Align.RIGHT)
+                    yy += rowH
+                }
             }
         }
-        val by = height - 24 * dp - 76 * dp
-        button(c, RectF(pad * 2, by, width - pad * 2, by + 52 * dp), "Back", false) { toMenu() }
+        val b3 = (inner - 16 * dp) / 3f
+        val by = bottomBtns + 10 * dp
+        button(c, RectF(pad * 2, by, pad * 2 + b3, by + 46 * dp), "Back", false) { toMenu() }
+        button(c, RectF(pad * 2 + b3 + 8 * dp, by, pad * 2 + b3 * 2 + 8 * dp, by + 46 * dp),
+            if (nickname.isNotEmpty()) "Nickname" else "Set name", false, size = 14f) { askNick { } }
+        button(c, RectF(pad * 2 + (b3 + 8 * dp) * 2, by, pad * 2 + inner, by + 46 * dp),
+            if (postScores) "Posting: on" else "Posting: off", false, selected = postScores, size = 13f) {
+            postScores = !postScores
+            prefs.edit().putBoolean("post", postScores).apply()
+        }
     }
 
     private fun drawHud(c: Canvas) {
@@ -1793,14 +2050,17 @@ class GameView(context: Context) : View(context) {
     private fun drawOver(c: Canvas) {
         val pad = 28 * dp
         val top = height * 0.2f
-        val extra = if (ascent) 26 * dp else 0f
+        val extra = (if (ascent) 26 * dp else 0f) + (if (postMsg.isNotEmpty()) 24 * dp else 0f)
         panel(c, pad, top, width - pad, top + 380 * dp + extra)
         val cx = width / 2f
         label(c, "Swallowed", cx, top + 56 * dp, 34f, VOID, bold = true)
         val modeTag = if (ascent) "Ascent · " else ""
         label(c, "$modeTag${DIFFS[diff].name}${if (startM > 0) " · from $startM m" else ""}", cx, top + 82 * dp, 14f, MUTED)
         label(c, "${score()}", cx, top + 146 * dp, 54f, WARM, bold = true)
+        val rival = ghost
         val note = when {
+            raceName.isNotEmpty() && rival != null && score() > rival.score -> "You beat $raceName!"
+            raceName.isNotEmpty() -> "$raceName scored ${rival?.score ?: 0}"
             newBest && ghostOn -> "You beat your ghost! New best"
             newBest -> "New best!"
             lastRank > 0 -> "High score #$lastRank"
@@ -1811,6 +2071,13 @@ class GameView(context: Context) : View(context) {
         if (ascent) {
             label(c, if (spRun > 0) "+$spRun skill point${if (spRun > 1) "s" else ""} · $sp to spend" else "$sp skill points to spend",
                 cx, top + 236 * dp, 14f, SHARD_C, bold = spRun > 0)
+        }
+        var ly = top + 236 * dp + (if (ascent) 26 * dp else 0f)
+        if (postMsg.isNotEmpty()) label(c, postMsg.take(52), cx, ly, 13f, postColor)
+        val pp = pendingPost
+        if (pp != null) {
+            button(c, RectF(width - pad - 20 * dp - 120 * dp, top + 18 * dp, width - pad - 20 * dp, top + 54 * dp), "Post score", false,
+                selected = true, size = 13f) { submitRun(pp.s, pp.m, pp.dur, true) }
         }
         button(c, RectF(pad + 20 * dp, top + 240 * dp + extra, width - pad - 20 * dp, top + 296 * dp + extra), "Climb again", true) { startRun() }
         button(c, RectF(pad + 20 * dp, top + 306 * dp + extra, width - pad - 20 * dp, top + 356 * dp + extra), "Menu", false) { toMenu() }

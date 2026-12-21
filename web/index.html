@@ -29,7 +29,10 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "1.6-web";
+const VERSION = "1.7-web";
+const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
+const SB_KEY = "sb_publishable__mQwX03JiDDI4IJvzOXUEA_aGGrjVfy";
+const PLATFORM = "web";
 
 const WARM = "rgb(255,179,71)", INK = "rgb(246,240,230)", MUTED = "rgb(176,168,200)";
 const VOIDC = "rgb(200,110,255)", SHARD_C = "rgb(120,230,255)", PANEL = "rgba(16,12,34,0.88)";
@@ -177,6 +180,10 @@ let rec = new Float32Array(4096), recN = 0, recT = 0;
 const gs = [0, 0, NaN, NaN];
 
 let camY = -110, camX = 0, shake = 0;
+// community leaderboard
+let nickname = store.get("nick", ""), postScores = store.get("post", true), devUsed = store.get("devUsed", false);
+let postMsg = "", postColor = MUTED, pendingGhost = null, raceName = "", pendingPost = null;
+let scoresView = "mine", commRange = 2, comm = { key: "", list: [], loading: false, error: "" }, commSel = -1, devNote = "";
 const trail = new Float32Array(TRAIL * 2);
 let trailN = 0, trailHead = 0;
 let tut = store.get("tutDone", false) ? 3 : 0, tutT = 0;
@@ -219,6 +226,69 @@ function record() {
   rec[recN] = x; rec[recN + 1] = y;
   rec[recN + 2] = att ? ax(att) : NaN; rec[recN + 3] = att ? att.y : NaN;
   recN += 4;
+}
+
+// ============================================================ community leaderboard (Supabase)
+async function sb(path, body) {
+  const opt = { method: body === undefined ? "GET" : "POST", headers: { apikey: SB_KEY, "Content-Type": "application/json" } };
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const r = await fetch(SB_URL + "/rest/v1/" + path, opt);
+  const txt = await r.text();
+  let data = null; try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = txt; }
+  if (!r.ok) throw new Error((data && (data.message || data.hint)) || ("HTTP " + r.status));
+  return data;
+}
+const NICK_RE = /^[A-Za-z0-9 _.-]{2,16}$/;
+function askNick() {
+  const n = window.prompt("Pick a nickname for the community leaderboard (2-16 letters, numbers, spaces, . _ -):", nickname || "");
+  if (n === null) return false;
+  const v = n.trim();
+  if (!NICK_RE.test(v)) { window.alert("That nickname won't work. Use 2-16 letters, numbers, spaces, dots, dashes or underscores."); return false; }
+  nickname = v; store.set("nick", v); return true;
+}
+function sinceFor(rangeIdx) {
+  if (rangeIdx === 2) return "-infinity";
+  const d = new Date();
+  if (rangeIdx === 0) d.setHours(0, 0, 0, 0); else d.setDate(d.getDate() - 7);
+  return d.toISOString();
+}
+function fetchBoard(force) {
+  const k = `${ascent ? "ascent" : "classic"}_${scoresTab}_${commRange}`;
+  if (!force && comm.key === k && (comm.loading || comm.list.length || comm.error)) return;
+  comm = { key: k, list: [], loading: true, error: "" }; commSel = -1;
+  sb("rpc/get_board", { p_mode: ascent ? "ascent" : "classic", p_difficulty: scoresTab, p_since: sinceFor(commRange), p_limit: 50 })
+    .then(list => { if (comm.key === k) { comm.list = list || []; comm.loading = false; } })
+    .catch(e => { if (comm.key === k) { comm.error = String(e.message || e); comm.loading = false; } });
+}
+function submitRun(s, m, dur, interactive) {
+  pendingPost = null;
+  if (!postScores || startM !== 0) return;
+  const pk = `postedBest_${ascent ? "a" : "c"}_${diff}`;
+  const prev = store.get(pk, 0);
+  if (s <= prev) { postMsg = `Community: your posted best is ${prev}`; postColor = MUTED; return; }
+  if (!nickname) {
+    if (!interactive) { pendingPost = { s, m, dur }; postMsg = "Tap Post score to join the community board"; postColor = SHARD_C; return; }
+    if (!askNick()) { pendingPost = { s, m, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED; return; }
+  }
+  postMsg = "Posting to community board…"; postColor = MUTED;
+  const ghostB64 = recN * 4 <= 400000 ? b64FromFloats(rec.slice(0, recN)) : null;
+  sb("rpc/submit_score", {
+    p_nickname: nickname, p_mode: ascent ? "ascent" : "classic", p_difficulty: diff, p_platform: PLATFORM,
+    p_score: s, p_meters: m, p_sparks: sparkCount, p_best_combo: bestCombo, p_duration_s: Math.max(0.1, t),
+    p_seed: seed, p_version: VERSION, p_dev_tools: ascent && devUsed, p_ghost: ghostB64,
+  }).then(() => { store.set(pk, s); postMsg = `Posted to the community board as ${nickname}`; postColor = SHARD_C; comm.key = ""; })
+    .catch(e => { postMsg = "Couldn't post: " + (e.message || e); postColor = "rgb(255,150,150)"; });
+}
+function raceCommunity(row) {
+  postMsg = ""; devNote = "Downloading ghost…";
+  sb(`scores?id=eq.${row.id}&select=ghost,seed`).then(rows => {
+    const r = rows && rows[0];
+    if (!r || !r.ghost) { devNote = "That run has no ghost"; return; }
+    const data = floatsFromB64(r.ghost);
+    pendingGhost = { seed: Number(r.seed) >>> 0, startM: 0, score: row.score, meters: row.meters, data, n: data.length / 4 };
+    raceName = row.nickname; devNote = "";
+    startRun();
+  }).catch(e => { devNote = "Couldn't download ghost: " + (e.message || e); });
 }
 
 // ============================================================ skills
@@ -516,6 +586,8 @@ function die() {
     g.n = g.data.length / 4;
     saveGhost(diff, g); ghost = g;
   }
+  postMsg = "";
+  submitRun(s, m, t, false);
 }
 
 function burst(px, py, c, n, speed) {
@@ -530,9 +602,13 @@ function go(s) { st = s; stT = 0; }
 function startRun() {
   store.set("diff", diff); store.set("ascent", ascent);
   maxAtStart = maxReached(diff);
-  ghost = loadGhost(diff);
-  ghostOn = racing && !!ghost;
-  if (ghostOn) { startM = ghost.startM; resetWorld(startM, ghost.seed); } else resetWorld(startM);
+  if (pendingGhost) { ghost = pendingGhost; pendingGhost = null; ghostOn = true; startM = 0; resetWorld(0, ghost.seed); }
+  else {
+    raceName = "";
+    ghost = loadGhost(diff);
+    ghostOn = racing && !!ghost;
+    if (ghostOn) { startM = ghost.startM; resetWorld(startM, ghost.seed); } else resetWorld(startM);
+  }
   go("PLAY"); vy = -150;
   if (ascent && devStartPu > 0) activate(PU_COMET + devStartPu - 1);
   burst(x, y, [255, 179, 71], 16, 20); Sound.play("boost", 0.7); buzz(10);
@@ -927,49 +1003,101 @@ function drawDev() {
   yy += 16;
   const row = (l, la, r, ra) => { button(pad, yy, half, bh, l, { size: 14 }, la); button(Wpx - pad - half, yy, half, bh, r, { size: 14 }, ra); yy += bh + gap; };
   const wide = (s, sel, a) => { button(pad, yy, Wpx - pad * 2, bh, s, { selected: sel, size: 14 }, a); yy += bh + gap; };
-  row("+1 skill point", () => addSp(1), "+10 skill points", () => addSp(10));
-  row("Remove all SP", () => addSp(-sp), "Max all skills", () => SKILLS.forEach(s => setRank(s.id, s.max)));
+  const used = () => { devUsed = true; store.set("devUsed", true); };
+  row("+1 skill point", () => { used(); addSp(1); }, "+10 skill points", () => { used(); addSp(10); });
+  row("Remove all SP", () => addSp(-sp), "Max all skills", () => { used(); SKILLS.forEach(s => setRank(s.id, s.max)); });
   wide("Reset all skills (no refund)", false, () => SKILLS.forEach(s => setRank(s.id, 0)));
-  wide(devFree ? "Free upgrades: ON" : "Free upgrades: off", devFree, () => { devFree = !devFree; store.set("dev_free", devFree); });
+  wide(devFree ? "Free upgrades: ON" : "Free upgrades: off", devFree, () => { devFree = !devFree; if (devFree) used(); store.set("dev_free", devFree); });
   const puName = devStartPu === 0 ? "none" : PU_NAMES[PU_COMET + devStartPu - 1];
-  wide(`Start Ascent runs with: ${puName}`, devStartPu > 0, () => { devStartPu = (devStartPu + 1) % 5; store.set("dev_pu", devStartPu); });
+  wide(`Start Ascent runs with: ${puName}`, devStartPu > 0, () => { devStartPu = (devStartPu + 1) % 5; if (devStartPu) used(); store.set("dev_pu", devStartPu); });
   const modeName = ascent ? "Ascent" : "Classic";
   wide(`Unlock checkpoints to 1000 m (${modeName} ${DIFFS[diff].name})`, false, () => store.set(key("maxM_" + diff), Math.max(1000, maxReached(diff))));
   wide(`Clear scores & ghost (${modeName} ${DIFFS[diff].name})`, false, () => {
     store.del(key("scores_" + diff)); store.del(key("maxM_" + diff)); store.del(key("ghost_" + diff)); refreshMode(); startM = 0;
   });
   wide("Replay tutorial", false, () => { tut = 0; store.set("tutDone", false); });
+  row("Test leaderboard", () => {
+    devNote = "Testing…";
+    sb("rpc/get_board", { p_mode: "classic", p_difficulty: 1, p_limit: 1 })
+      .then(l => { devNote = `Leaderboard OK (${(l || []).length ? "has scores" : "no scores yet"})`; })
+      .catch(e => { devNote = "Leaderboard error: " + (e.message || e); });
+  }, "Reset Ascent + dev flag", () => {
+    SKILLS.forEach(s => setRank(s.id, 0)); addSp(-sp); devFree = false; devStartPu = 0;
+    store.set("dev_free", false); store.set("dev_pu", 0); devUsed = false; store.set("devUsed", false);
+    devNote = "Ascent progress reset; scores no longer marked as dev";
+  });
+  if (devNote) label(devNote, Wpx / 2, yy + 14, 13, SHARD_C);
   button(pad, Hpx - 72, Wpx - pad * 2, 48, "Back", { primary: true }, toMenu);
 }
 
 function drawScores() {
   dim(0.47);
   const pad = 20, cx = Wpx / 2;
-  panel(pad, Hpx * 0.08, Wpx - pad, Hpx - 24);
-  let yy = Hpx * 0.08 + 48;
-  label("High scores", cx, yy, 28, WARM, true);
-  yy += 20; label(ascent ? "Ascent mode" : "Classic mode", cx, yy, 13, MUTED);
-  yy += 12;
-  const segW = (Wpx - pad * 4 - 16) / 3;
-  for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 44, DIFFS[i].name, { selected: i === scoresTab, size: 15 }, () => { scoresTab = i; });
-  yy += 76;
-  const list = loadScores(scoresTab), lx = pad * 2, rx = Wpx - pad * 2;
-  if (!list.length) label(`No climbs yet on ${DIFFS[scoresTab].name}`, cx, yy + 20, 16, MUTED);
-  else {
-    label("#", lx, yy, 12, MUTED, false, "left"); label("score", lx + 34, yy, 12, MUTED, false, "left");
-    label("height · sparks", cx + 20, yy, 12, MUTED); label("date", rx, yy, 12, MUTED, false, "right");
-    yy += 30;
-    const rowH = Math.min(42, Hpx * 0.58 / 10);
-    list.forEach((e, i) => {
-      const col = i === 0 ? WARM : INK;
-      label(String(i + 1), lx, yy, 16, col, i === 0, "left");
-      label(String(e.score), lx + 34, yy, 18, col, true, "left");
-      label(`${e.meters} m${e.startM > 0 ? ` (from ${e.startM})` : ""} · ✦${e.sparks}`, cx + 20, yy, 13, MUTED);
-      label(new Date(e.day).toLocaleDateString(undefined, { month: "short", day: "numeric" }), rx, yy, 13, MUTED, false, "right");
-      yy += rowH;
-    });
+  panel(pad, Hpx * 0.06, Wpx - pad, Hpx - 20);
+  let yy = Hpx * 0.06 + 44;
+  label("High scores", cx, yy, 26, WARM, true);
+  yy += 18; label(ascent ? "Ascent mode" : "Classic mode", cx, yy, 13, MUTED);
+  yy += 10;
+  const inner = Wpx - pad * 4, half = (inner - 8) / 2;
+  button(pad * 2, yy, half, 38, "Mine", { selected: scoresView === "mine", size: 14 }, () => { scoresView = "mine"; });
+  button(pad * 2 + half + 8, yy, half, 38, "Community", { selected: scoresView === "community", size: 14 }, () => { scoresView = "community"; fetchBoard(false); });
+  yy += 46;
+  const segW = (inner - 16) / 3;
+  for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 38, DIFFS[i].name, { selected: i === scoresTab, size: 14 }, () => { scoresTab = i; if (scoresView === "community") fetchBoard(false); });
+  yy += 46;
+  const lx = pad * 2, rx = Wpx - pad * 2, bottomBtns = Hpx - 20 - 70;
+  if (scoresView === "community") {
+    const names = ["Today", "This week", "All-time"];
+    for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 34, names[i], { selected: i === commRange, size: 13 }, () => { commRange = i; fetchBoard(false); });
+    yy += 62;
+    fetchBoard(false);
+    if (comm.loading) label("Loading…", cx, yy + 10, 15, MUTED);
+    else if (comm.error) { label("Couldn't load the board:", cx, yy + 10, 14, "rgb(255,150,150)"); label(comm.error.slice(0, 48), cx, yy + 32, 12, MUTED); }
+    else if (!comm.list.length) label("No scores here yet. Be the first!", cx, yy + 10, 15, MUTED);
+    else {
+      const rowH = 32, maxRows = Math.max(1, Math.floor((bottomBtns - 60 - yy) / rowH));
+      comm.list.slice(0, maxRows).forEach((e, i) => {
+        const ry = yy + i * rowH;
+        if (i === commSel) { rrect(lx - 8, ry - 21, rx - lx + 16, rowH - 2, 10); ctx.fillStyle = "rgba(255,179,71,0.18)"; ctx.fill(); }
+        const mine = e.nickname === nickname, col = i === 0 ? WARM : mine ? SHARD_C : INK;
+        label(String(i + 1), lx, ry, 14, col, i === 0, "left");
+        label(e.nickname + (e.dev_tools ? " (dev)" : ""), lx + 28, ry, 15, col, true, "left");
+        label(`${e.meters} m · ${e.platform === "android" ? "app" : "web"}`, rx - 64, ry, 12, MUTED, false, "right");
+        label(String(e.score), rx, ry, 16, col, true, "right");
+        buttons.push({ x: lx - 8, y: ry - 22, w: rx - lx + 16, h: rowH, action: () => { commSel = i; } });
+      });
+      const sel = comm.list[commSel];
+      if (sel) {
+        const can = sel.has_ghost && sel.platform === PLATFORM;
+        button(pad * 2, bottomBtns - 52, inner, 44, can ? `Race ${sel.nickname}'s ghost` : sel.has_ghost ? "Ghost is from the Android app" : "No ghost saved for this run",
+          { primary: can, enabled: can, size: 15 }, () => raceCommunity(sel));
+      }
+    }
+    if (devNote) label(devNote, cx, bottomBtns - 62, 12, SHARD_C);
+    label(nickname ? `You post as ${nickname}${postScores ? "" : " (posting off)"}` : "You'll pick a nickname when you first post", cx, bottomBtns - 6, 12, MUTED);
+  } else {
+    yy += 20;
+    const list = loadScores(scoresTab);
+    if (!list.length) label(`No climbs yet on ${DIFFS[scoresTab].name}`, cx, yy + 20, 16, MUTED);
+    else {
+      label("#", lx, yy, 12, MUTED, false, "left"); label("score", lx + 34, yy, 12, MUTED, false, "left");
+      label("height · sparks", cx + 20, yy, 12, MUTED); label("date", rx, yy, 12, MUTED, false, "right");
+      yy += 30;
+      const rowH = Math.min(40, (bottomBtns - yy - 10) / 10);
+      list.forEach((e, i) => {
+        const col = i === 0 ? WARM : INK;
+        label(String(i + 1), lx, yy, 16, col, i === 0, "left");
+        label(String(e.score), lx + 34, yy, 18, col, true, "left");
+        label(`${e.meters} m${e.startM > 0 ? ` (from ${e.startM})` : ""} · ✦${e.sparks}`, cx + 20, yy, 13, MUTED);
+        label(new Date(e.day).toLocaleDateString(undefined, { month: "short", day: "numeric" }), rx, yy, 13, MUTED, false, "right");
+        yy += rowH;
+      });
+    }
   }
-  button(pad * 2, Hpx - 100, Wpx - pad * 4, 52, "Back", {}, toMenu);
+  const b3 = (inner - 16) / 3;
+  button(pad * 2, bottomBtns + 10, b3, 46, "Back", {}, toMenu);
+  button(pad * 2 + b3 + 8, bottomBtns + 10, b3, 46, nickname ? "Nickname" : "Set name", { size: 14 }, () => { askNick(); });
+  button(pad * 2 + (b3 + 8) * 2, bottomBtns + 10, b3, 46, postScores ? "Posting: on" : "Posting: off", { selected: postScores, size: 13 }, () => { postScores = !postScores; store.set("post", postScores); });
 }
 
 function drawHud() {
@@ -1040,15 +1168,22 @@ function drawPause() {
 }
 
 function drawOver() {
-  const pad = 28, top = Hpx * 0.2, extra = ascent ? 26 : 0, cx = Wpx / 2;
+  const pad = 28, top = Hpx * 0.18, extra = (ascent ? 26 : 0) + (postMsg ? 24 : 0), cx = Wpx / 2;
   panel(pad, top, Wpx - pad, top + 380 + extra);
   label("Swallowed", cx, top + 56, 34, VOIDC, true);
   label(`${ascent ? "Ascent · " : ""}${DIFFS[diff].name}${startM > 0 ? ` · from ${startM} m` : ""}`, cx, top + 82, 14, MUTED);
   label(String(score()), cx, top + 146, 54, WARM, true);
-  const note = newBest && ghostOn ? "You beat your ghost! New best" : newBest ? "New best!" : lastRank > 0 ? `High score #${lastRank}` : `Best ${bestScore(diff)}`;
+  const beatRival = raceName && ghost && score() > ghost.score;
+  const note = beatRival ? `You beat ${raceName}!` : raceName ? `${raceName} scored ${ghost ? ghost.score : "?"}` : newBest && ghostOn ? "You beat your ghost! New best" : newBest ? "New best!" : lastRank > 0 ? `High score #${lastRank}` : `Best ${bestScore(diff)}`;
   label(note, cx, top + 174, 15, newBest || lastRank > 0 ? WARM : MUTED, newBest);
   label(`${meters()} m · ✦ ${sparkCount} · best combo ${bestCombo}`, cx, top + 210, 14, INK);
-  if (ascent) label(spRun > 0 ? `+${spRun} skill point${spRun > 1 ? "s" : ""} · ${sp} to spend` : `${sp} skill points to spend`, cx, top + 236, 14, SHARD_C, spRun > 0);
+  let ly = top + 236;
+  if (ascent) { label(spRun > 0 ? `+${spRun} skill point${spRun > 1 ? "s" : ""} · ${sp} to spend` : `${sp} skill points to spend`, cx, ly, 14, SHARD_C, spRun > 0); ly += 26; }
+  if (postMsg) label(postMsg.slice(0, 52), cx, ly, 13, postColor);
+  if (pendingPost) {
+    const pp = pendingPost;
+    button(Wpx - pad - 20 - 120, top + 18, 120, 36, "Post score", { selected: true, size: 13 }, () => submitRun(pp.s, pp.m, pp.dur, true));
+  }
   button(pad + 20, top + 240 + extra, Wpx - pad * 2 - 40, 56, "Climb again", { primary: true }, startRun);
   button(pad + 20, top + 306 + extra, Wpx - pad * 2 - 40, 50, "Menu", {}, toMenu);
 }
