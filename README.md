@@ -11,3 +11,9 @@ Stars: white are steady, blue drift side to side, orange snap a second after you
 green reel you in fast and launch you harder. Collect sparks for bonus points.
 
 Built by GitHub Actions: Actions tab → latest "Build APK" run → download the Tether-v… artifact.
+
+## Menu and extras (v1.4)
+Difficulty (Easy / Normal / Hard), start from any 100 m checkpoint you've reached, top-10 high scores
+per difficulty, synthesized sound effects with an on/off switch, a sky that changes with altitude
+(dusk → night → aurora → deep space), 100 m markers and a best-height line, pause, combos for quick
+regrabs, screen shake, and a first-run tutorial.
