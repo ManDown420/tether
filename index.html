@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Tether</title>
+<meta name="description" content="Tether: a one-thumb climbing game. Rope onto stars, swing, and fling yourself upward before the void catches you.">
+<meta name="theme-color" content="#0b1e2e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tether">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<style>
+html,body{margin:0;height:100%;background:#0b1e2e;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+canvas{display:block;width:100vw;height:100vh;height:100dvh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+{
+// ============================================================ constants
+const W = 100, G = 120, RANGE = 40, REEL = 10, LMIN = 10, LMAX = 46, ROPE_SPEED = 90, DRAG_GAIN = 0.9;
+const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R = 2.6, FRAGILE_TIME = 1.1;
+const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
+const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
+const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
+const VERSION = "1.6-web";
+
+const WARM = "rgb(255,179,71)", INK = "rgb(246,240,230)", MUTED = "rgb(176,168,200)";
+const VOIDC = "rgb(200,110,255)", SHARD_C = "rgb(120,230,255)", PANEL = "rgba(16,12,34,0.88)";
+const rgba = (r, g, b, a) => `rgba(${r | 0},${g | 0},${b | 0},${Math.max(0, Math.min(1, a))})`;
+
+const DIFFS = [
+  { name: "Easy", voidMul: 0.7, gapMul: 0.9, hazardMul: 0.5 },
+  { name: "Normal", voidMul: 1, gapMul: 1, hazardMul: 1 },
+  { name: "Hard", voidMul: 1.3, gapMul: 1.1, hazardMul: 1.6 },
+];
+const BRANCHES = ["Rope", "Momentum", "Fortune"];
+const SKILLS = [
+  ["reach", 0, "Long Reach", "Rope reaches 3 further per rank", 3],
+  ["reel", 0, "Quick Reel", "Reel in and let out faster", 3],
+  ["yank", 0, "Hard Yank", "Long grabs pull you in harder", 3],
+  ["slack", 0, "Featherline", "Let out more rope (+6 per rank)", 2],
+  ["twin", 0, "Twin Tether", "A second finger fires a second rope", 1, true],
+  ["pump", 1, "Power Pump", "Swings build speed faster", 3],
+  ["fling", 1, "Slingshot", "+4% fling speed per rank", 3],
+  ["air", 1, "Air Control", "Slide while airborne to drift", 2],
+  ["feather", 1, "Featherfall", "Caps how fast you can fall", 2],
+  ["dash", 1, "Star Dash", "Double-tap mid-air for an upward burst", 1, true],
+  ["magnet", 2, "Spark Magnet", "Bigger pickup radius", 3],
+  ["window", 2, "Combo Window", "+0.3 s to chain grabs", 2],
+  ["cap", 2, "Combo Cap", "Combos climb 1x higher per rank", 2],
+  ["ward", 2, "Void Ward", "Void starts lower, rises 4% slower", 3],
+  ["wind", 2, "Second Wind", "Once per run the void spits you back up", 1, true],
+].map(([id, branch, name, desc, max, keystone]) => ({ id, branch, name, desc, max, keystone: !!keystone }));
+const PU_NAMES = { [PU_COMET]: "Comet", [PU_MAGNET]: "Magnet", [PU_BUBBLE]: "Bubble", [PU_SLOW]: "Slow-mo" };
+const PU_RGB = { [PU_COMET]: [255, 120, 80], [PU_MAGNET]: [255, 220, 90], [PU_BUBBLE]: [140, 220, 255], [PU_SLOW]: [190, 150, 255] };
+const SKY_M = [0, 200, 450, 800];
+const SKY = [
+  [[24, 28, 70], [90, 50, 110], [210, 110, 90]],
+  [[8, 22, 40], [22, 26, 60], [40, 20, 62]],
+  [[4, 16, 26], [10, 30, 40], [20, 18, 48]],
+  [[2, 2, 8], [12, 6, 26], [26, 8, 40]],
+];
+
+// ============================================================ storage
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("tether_" + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem("tether_" + k, JSON.stringify(v)); } catch (e) { } },
+  del(k) { try { localStorage.removeItem("tether_" + k); } catch (e) { } },
+};
+
+// seeded random generator (mulberry32) so a seed always rebuilds the same sky
+function makeRng(seed) {
+  let a = seed >>> 0;
+  return {
+    nextFloat() {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    },
+    nextBool() { return this.nextFloat() < 0.5; },
+    nextInt(n) { return Math.floor(this.nextFloat() * n); },
+  };
+}
+const fx = makeRng((Math.random() * 4294967296) >>> 0);
+
+// ============================================================ sound (synthesized with Web Audio)
+const Sound = {
+  enabled: store.get("sound", true), ctx: null, buffers: {}, rumbleSrc: null, rumbleGain: null,
+  init() {
+    if (this.ctx) return;
+    try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    const rate = this.ctx.sampleRate, TAU = Math.PI * 2;
+    let seed = 9; const n = () => { seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1; };
+    const sweep = (t, d, f0, f1) => Math.sin(TAU * (f0 * t + (f1 - f0) * t * t / (2 * d)));
+    const make = (name, dur, gen) => {
+      const len = Math.floor(dur * rate), b = this.ctx.createBuffer(1, len, rate), d = b.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.max(-1, Math.min(1, gen(i / rate))) * 0.85;
+      this.buffers[name] = b;
+    };
+    make("grab", 0.09, t => (sweep(t, 0.09, 900, 250) * 0.6 + n() * 0.25) * Math.exp(-t * 40));
+    make("release", 0.15, t => (n() * 0.22 + sweep(t, 0.15, 300, 620) * 0.18) * Math.sin(Math.PI * t / 0.15));
+    make("spark", 0.35, t => (Math.sin(TAU * 1318 * t) + 0.6 * Math.sin(TAU * 1976 * t)) * Math.exp(-t * 9) * 0.35);
+    make("snap", 0.16, t => n() * Math.exp(-t * 25) * 0.7 + sweep(t, 0.16, 400, 100) * 0.3 * Math.exp(-t * 20));
+    make("boost", 0.18, t => sweep(t, 0.18, 300, 1400) * (1 - t / 0.18) * 0.5);
+    make("death", 0.8, t => sweep(t, 0.8, 220, 50) * Math.exp(-t * 3) * 0.6 + n() * Math.exp(-t * 4) * 0.3);
+    make("milestone", 0.6, t => (Math.sin(TAU * 880 * t) + 0.5 * Math.sin(TAU * 1320 * t)) * Math.exp(-t * 5) * 0.32);
+    make("click", 0.04, t => Math.sin(TAU * 1200 * t) * Math.exp(-t * 80) * 0.4);
+    make("rumble", 1.0, t => (0.5 * Math.sin(TAU * 45 * t) + 0.3 * Math.sin(TAU * 62 * t) + 0.2 * Math.sin(TAU * 31 * t)) * (0.8 + 0.2 * Math.sin(TAU * 2 * t)));
+  },
+  unlock() { this.init(); if (this.ctx && this.ctx.state === "suspended") this.ctx.resume(); },
+  play(name, vol = 1, pitch = 1) {
+    if (!this.enabled || !this.ctx || !this.buffers[name]) return;
+    const s = this.ctx.createBufferSource(), g = this.ctx.createGain();
+    s.buffer = this.buffers[name]; s.playbackRate.value = Math.max(0.5, Math.min(2, pitch));
+    g.gain.value = vol; s.connect(g); g.connect(this.ctx.destination); s.start();
+  },
+  rumble(level) {
+    const l = this.enabled ? Math.max(0, Math.min(1, level)) : 0;
+    if (!this.ctx) return;
+    if (l > 0.01) {
+      if (!this.rumbleSrc) {
+        this.rumbleSrc = this.ctx.createBufferSource(); this.rumbleSrc.buffer = this.buffers.rumble; this.rumbleSrc.loop = true;
+        this.rumbleGain = this.ctx.createGain(); this.rumbleSrc.connect(this.rumbleGain); this.rumbleGain.connect(this.ctx.destination);
+        this.rumbleSrc.start();
+      }
+      this.rumbleGain.gain.value = l;
+    } else if (this.rumbleSrc) {
+      try { this.rumbleSrc.stop(); } catch (e) { }
+      this.rumbleSrc = null;
+    }
+  },
+};
+const buzz = ms => { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) { } };
+
+// ============================================================ state
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+let Wpx = 0, Hpx = 0, dpr = 1, sc = 1;
+
+let st = "MENU", stT = 0;
+let ascent = store.get("ascent", false), diff = Math.min(2, Math.max(0, store.get("diff", 1)));
+let startM = 0, scoresTab = diff, skillTab = 0;
+let buttons = [];
+
+let sp = store.get("sp", 0);
+const ranks = {};
+for (const s of SKILLS) ranks[s.id] = store.get("sk_" + s.id, 0);
+let devFree = store.get("dev_free", false), devStartPu = store.get("dev_pu", 0);
+let titleTaps = 0, titleTapT = 0;
+
+let seed = 0, rnd = makeRng(1);
+let anchors = [], pickups = [], particles = [], floaters = [];
+let genX = 50, genY = -20, nextShardY = 0, nextPuY = 0;
+
+let x = 50, y = 0, vx = 0, vy = 0, att = null, att2 = null, rope2L = 0, attT = 0, ropeL = 0, zipTo = 0;
+let lastAnchor = null, lastAnchorUntil = 0, holding = false, primaryId = -1;
+let touchX = 0, touchY = 0, downX = 0, ctrlY = 0, baseL = 0, ctrl = false, lastDownT = -10;
+
+let t = 0, acc = 0, lastMs = 0, voidY = 120, best = 0;
+let sparkCount = 0, sparkPts = 0, bonusPts = 0, combo = 0, bestCombo = 0, lastRelease = -10, airborne = false;
+let nextMilestone = 100, maxAtStart = 0, spRun = 0, lastRank = 0, newBest = false;
+let windLeft = false, shield = false, dashCd = 0, cometT = 0, magnetT = 0, slowT = 0;
+
+let range = RANGE, ropeSpeed = ROPE_SPEED, dragGain = DRAG_GAIN, zipK = ZIP_K, lmax = LMAX, pump = PUMP;
+let flingMul = 1.08, airAcc = 0, fallCap = Infinity, pickR = 2.5, comboWin = COMBO_WINDOW, comboCap = 8, voidMulSkill = 1;
+
+let racing = store.get("race", false), ghost = null, ghostOn = false, menuGhost = null;
+let rec = new Float32Array(4096), recN = 0, recT = 0;
+const gs = [0, 0, NaN, NaN];
+
+let camY = -110, camX = 0, shake = 0;
+const trail = new Float32Array(TRAIL * 2);
+let trailN = 0, trailHead = 0;
+let tut = store.get("tutDone", false) ? 3 : 0, tutT = 0;
+
+const stars = [];
+{ const r = makeRng(3); for (let i = 0; i < 200; i++) stars.push([r.nextFloat(), r.nextFloat(), r.nextFloat()]); }
+
+// ============================================================ persistence helpers
+const key = b => ascent ? "a_" + b : b;
+const maxReached = d => store.get(key("maxM_" + d), 0);
+const checkpoints = d => { const a = []; for (let i = 0; i <= Math.floor(maxReached(d) / 100); i++) a.push(i * 100); return a; };
+const maxStart = () => { const c = checkpoints(diff); return c[c.length - 1]; };
+const loadScores = d => store.get(key("scores_" + d), []);
+function saveScore(e) {
+  const list = loadScores(diff); list.push(e); list.sort((a, b) => b.score - a.score);
+  const top = list.slice(0, 10); store.set(key("scores_" + diff), top);
+  const r = top.indexOf(e); return r >= 0 ? r + 1 : 0;
+}
+const bestScore = d => { const l = loadScores(d); return l.length ? l[0].score : 0; };
+
+function b64FromFloats(f) {
+  const bytes = new Uint8Array(f.buffer, f.byteOffset, f.byteLength);
+  let s = ""; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function floatsFromB64(b) {
+  const s = atob(b), bytes = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+}
+function loadGhost(d) {
+  const g = store.get(key("ghost_" + d), null);
+  if (!g) return null;
+  try { const data = floatsFromB64(g.data); return { seed: g.seed, startM: g.startM, score: g.score, meters: g.meters, data, n: data.length / 4 }; }
+  catch (e) { return null; }
+}
+function saveGhost(d, g) { store.set(key("ghost_" + d), { seed: g.seed, startM: g.startM, score: g.score, meters: g.meters, data: b64FromFloats(g.data) }); }
+function record() {
+  if (recN + 4 > rec.length) { const n = new Float32Array(rec.length * 2); n.set(rec); rec = n; }
+  rec[recN] = x; rec[recN + 1] = y;
+  rec[recN + 2] = att ? ax(att) : NaN; rec[recN + 3] = att ? att.y : NaN;
+  recN += 4;
+}
+
+// ============================================================ skills
+const rank = id => ranks[id] || 0;
+const sk = id => ascent ? rank(id) : 0;
+const cost = (s, next) => devFree ? 0 : s.keystone ? 5 : next;
+const unlocked = s => !s.keystone || SKILLS.filter(o => o.branch === s.branch && !o.keystone).every(o => rank(o.id) >= 1);
+function setRank(id, r) { ranks[id] = r; store.set("sk_" + id, r); }
+function addSp(n) { sp = Math.max(0, sp + n); store.set("sp", sp); }
+function buy(s) {
+  const r = rank(s.id); if (r >= s.max || !unlocked(s)) return;
+  const c = cost(s, r + 1); if (sp < c) return;
+  addSp(-c); setRank(s.id, r + 1); Sound.play("milestone", 0.6, 1.2);
+}
+function spentOn(s) { let tot = 0; for (let r = 1; r <= rank(s.id); r++) tot += s.keystone ? 5 : r; return tot; }
+function respec() { let ref = 0; for (const s of SKILLS) { ref += spentOn(s); setRank(s.id, 0); } addSp(ref); }
+function applySkills() {
+  range = RANGE + 3 * sk("reach");
+  ropeSpeed = ROPE_SPEED * (1 + 0.3 * sk("reel")); dragGain = DRAG_GAIN * (1 + 0.15 * sk("reel"));
+  zipK = ZIP_K * (1 + 0.2 * sk("yank")); lmax = LMAX + 6 * sk("slack");
+  pump = PUMP * (1 + 0.25 * sk("pump")); flingMul = 1.08 + 0.04 * sk("fling");
+  airAcc = 35 * sk("air"); fallCap = sk("feather") > 0 ? 170 - 35 * sk("feather") : Infinity;
+  pickR = 2.5 + 2.5 * sk("magnet"); comboWin = COMBO_WINDOW + 0.3 * sk("window");
+  comboCap = 8 + 4 * sk("cap"); voidMulSkill = 1 - 0.04 * sk("ward");
+}
+
+// ============================================================ world
+const ax = a => a.kind === MOVER ? a.bx + Math.sin(t * a.spd + a.ph) * a.amp : a.bx;
+const f = (a, b) => a + rnd.nextFloat() * (b - a);
+const newAnchor = (bx, ay, kind) => ({ bx, y: ay, kind, amp: f(8, 16), spd: f(0.8, 1.6), ph: f(0, 6.28), broken: false });
+
+function resetWorld(fromM, worldSeed) {
+  seed = worldSeed === undefined ? (Math.random() * 4294967296) >>> 0 : worldSeed;
+  rnd = makeRng(seed);
+  recN = 0; recT = 0;
+  applySkills();
+  anchors = []; pickups = []; particles = []; floaters = [];
+  const y0 = -fromM * UPM;
+  genX = 50; genY = y0 - 20; nextShardY = y0 - 500; nextPuY = y0 - 450;
+  anchors.push({ bx: 50, y: genY, kind: NORMAL, amp: 0, spd: 0, ph: 0, broken: false });
+  x = 50; y = y0; vx = 0; vy = 0;
+  att = null; att2 = null; holding = false; lastAnchor = null; ctrl = false;
+  t = 0; voidY = y0 + 130 + 20 * sk("ward"); best = -y0;
+  sparkCount = 0; sparkPts = 0; bonusPts = 0; combo = 0; bestCombo = 0; spRun = 0;
+  lastRelease = -10; airborne = false;
+  nextMilestone = Math.floor(fromM / 100) * 100 + 100;
+  windLeft = sk("wind") > 0; shield = false; dashCd = 0; cometT = 0; magnetT = 0; slowT = 0;
+  camY = y0 - 110; camX = 0; trailN = 0;
+  generate();
+}
+
+function setupDemo() {
+  resetWorld(0);
+  const a = anchors[0];
+  att = a; attT = ZIP_TIME; ctrl = true; ropeL = 22; baseL = 22;
+  x = a.bx + 14; y = a.y + 17; vx = 40;
+}
+
+function pickKind(h) {
+  const hm = DIFFS[diff].hazardMul, r = rnd.nextFloat();
+  if (h > 400 && r < 0.08) return BOOST;
+  if (h > 300 && r < 0.08 + Math.min(0.2, h / 4000) * hm) return MOVER;
+  if (h > 600 && r < 0.16 + Math.min(0.35, h / 3000) * hm) return FRAGILE;
+  return NORMAL;
+}
+
+function generate() {
+  const d = DIFFS[diff];
+  while (genY > camY - 400) {
+    const h = -genY;
+    const gap = f(14 + Math.min(h / 150, 6), 22 + Math.min(h / 100, 8)) * d.gapMul;
+    const dxm = Math.sqrt(Math.max(36 * 36 - gap * gap, 0));
+    const px = genX, py = genY;
+    genX = Math.min(90, Math.max(10, genX + f(-dxm, dxm)));
+    genY -= gap;
+    anchors.push(newAnchor(genX, genY, pickKind(h)));
+    if (rnd.nextFloat() < 0.35) anchors.push(newAnchor(f(10, 90), genY + f(-8, 8), pickKind(h)));
+    if (rnd.nextFloat() < 0.6) {
+      if (rnd.nextBool()) {
+        const u = f(0.3, 0.7), side = rnd.nextBool() ? 1 : -1;
+        const sx = Math.min(96, Math.max(4, px + (genX - px) * u + side * f(16, 28)));
+        pickups.push({ x: sx, y: py + (genY - py) * u + f(-6, 6), kind: SPARK, taken: false });
+      } else {
+        pickups.push({ x: Math.min(96, Math.max(4, genX + f(-8, 8))), y: genY - f(16, 26), kind: SPARK, taken: false });
+      }
+    }
+    if (ascent) {
+      if (genY < nextShardY) {
+        nextShardY -= f(600, 900);
+        const sx = rnd.nextBool() ? f(3, 10) : f(90, 97);
+        pickups.push({ x: sx, y: genY + f(-10, 10), kind: SHARD, taken: false });
+      }
+      if (genY < nextPuY) {
+        nextPuY -= f(550, 950);
+        const kind = PU_COMET + rnd.nextInt(4);
+        pickups.push({ x: Math.min(94, Math.max(6, genX + f(-14, 14))), y: genY - f(6, 12), kind, taken: false });
+      }
+    }
+  }
+  anchors = anchors.filter(a => !(a.y > voidY + 60 && a !== att && a !== att2));
+  pickups = pickups.filter(p => !(p.y > voidY + 60));
+}
+
+function target(exclude) {
+  let pick = null, bs = Infinity;
+  for (const a of anchors) {
+    if (a.broken || a === exclude || (a === lastAnchor && t < lastAnchorUntil)) continue;
+    const d = Math.hypot(ax(a) - x, a.y - y);
+    if (d < range && a.y < y + 5) {
+      const s = d + 0.6 * (a.y - y);
+      if (s < bs) { bs = s; pick = a; }
+    }
+  }
+  return pick;
+}
+
+const meters = () => Math.floor(best / UPM);
+const mult = () => 1 + 0.25 * Math.min(combo, comboCap);
+const score = () => meters() + sparkPts + bonusPts;
+const floater = (s, c) => floaters.push({ s, x, y: y - 5, life: 1.4, c });
+
+// ============================================================ simulation
+function constrain(a, len) {
+  const axv = ax(a), dx = x - axv, dy = y - a.y, d = Math.hypot(dx, dy);
+  if (d > len) {
+    const nx = dx / d, ny = dy / d;
+    x = axv + nx * len; y = a.y + ny * len;
+    const vr = vx * nx + vy * ny;
+    if (vr > 0) { vx -= vr * nx; vy -= vr * ny; }
+  }
+}
+
+function step(dt, demo) {
+  t += dt;
+  if (!demo) {
+    best = Math.max(best, -y);
+    voidY -= Math.min(7 + best / 150, 30) * DIFFS[diff].voidMul * voidMulSkill * dt;
+    if (airborne && t - lastRelease > comboWin && combo > 0) combo = 0;
+    if (cometT > 0) cometT -= dt;
+    if (magnetT > 0) magnetT -= dt;
+    if (dashCd > 0) dashCd -= dt;
+  }
+  if (holding && !att && cometT <= 0) { const a = target(null); if (a) grab(a); }
+
+  if (cometT > 0) { att = null; att2 = null; vy = Math.min(vy, -170); vx *= 1 - 2 * dt; }
+  else vy += G * dt;
+
+  const a = att;
+  if (a) {
+    attT += dt;
+    const axv = ax(a), dx = x - axv, dy = y - a.y, d = Math.max(Math.hypot(dx, dy), 1e-4);
+    if (!ctrl && attT < ZIP_TIME && d > zipTo + 1) {
+      const pull = zipK * (d - zipTo);
+      vx -= dx / d * pull * dt; vy -= dy / d * pull * dt;
+      ropeL = Math.min(ropeL, d);
+    } else {
+      if (!ctrl) { ctrl = true; baseL = ropeL; ctrlY = touchY; }
+      if (a.kind === BOOST) baseL -= REEL * 3 * dt;
+      const drag = demo ? 0 : (touchY - ctrlY) / Math.max(sc, 1e-3) * dragGain;
+      let want = baseL + drag;
+      if (want < LMIN) { baseL = LMIN - drag; want = LMIN; }
+      if (want > lmax) { baseL = lmax - drag; want = lmax; }
+      const s = ropeSpeed * dt;
+      ropeL = want > ropeL ? Math.min(want, ropeL + s) : Math.max(want, ropeL - s);
+    }
+    if (y > a.y) {
+      let tx = -dy / d, ty = dx / d;
+      if (tx * vx + ty * vy < 0) { tx = -tx; ty = -ty; }
+      vx += tx * pump * dt; vy += ty * pump * dt;
+    }
+    if (!demo && attT > 3) combo = 0;
+    if (!demo && a.kind === FRAGILE && attT > FRAGILE_TIME) {
+      a.broken = true; att = null;
+      if (!att2) { airborne = true; lastRelease = t; }
+      burst(axv, a.y, [255, 140, 90], 18, 18);
+      Sound.play("snap"); shake = Math.max(shake, 1.2); buzz(30);
+    }
+  } else if (!demo && holding && airAcc > 0 && !att2 && cometT <= 0) {
+    const steer = Math.max(-1, Math.min(1, (touchX - downX) / 60));
+    vx += steer * airAcc * dt;
+  }
+  if (!demo && att2 && att2.broken) att2 = null;
+
+  x += vx * dt; y += vy * dt;
+  if (att) constrain(att, ropeL);
+  if (att2) constrain(att2, rope2L);
+  if (vy > fallCap) vy = fallCap;
+  const s0 = Math.hypot(vx, vy);
+  if (s0 > VMAX) { vx *= VMAX / s0; vy *= VMAX / s0; }
+  if (demo) { const k = 1 - 0.8 * dt; vx *= k; vy *= k; return; }
+
+  const reach = ORB_R + pickR;
+  for (const p of pickups) {
+    if (p.taken) continue;
+    let dx = x - p.x, dy = y - p.y, d = Math.hypot(dx, dy);
+    if (magnetT > 0 && d < 32 && d > 0.01) {
+      p.x += dx / d * 120 * dt; p.y += dy / d * 120 * dt;
+      dx = x - p.x; dy = y - p.y; d = Math.hypot(dx, dy);
+    }
+    if (d < reach) collect(p);
+  }
+
+  recT += dt;
+  while (recT >= GHOST_DT) { recT -= GHOST_DT; record(); }
+  if (meters() >= nextMilestone) {
+    Sound.play("milestone", 0.7);
+    if (ascent && nextMilestone > maxAtStart) {
+      const pts = diff === 2 ? 2 : 1;
+      addSp(pts); spRun += pts;
+      floater(`+${pts} skill point${pts > 1 ? "s" : ""}`, SHARD_C);
+    }
+    nextMilestone += 100;
+  }
+  if (y > voidY - ORB_R) {
+    if (shield) { shield = false; rescue("Bubble popped!"); }
+    else if (windLeft) { windLeft = false; rescue("Second Wind!"); }
+    else die();
+  }
+}
+
+function rescue(msg) {
+  att = null; att2 = null; vy = -210; voidY = y + 70;
+  burst(x, y, [120, 230, 255], 30, 26); shake = 2;
+  Sound.play("boost"); buzz(40); floater(msg, SHARD_C);
+}
+
+function collect(p) {
+  p.taken = true;
+  if (p.kind === SPARK) {
+    sparkCount++; sparkPts += Math.floor(5 * mult());
+    burst(p.x, p.y, [255, 230, 140], 10, 14);
+    Sound.play("spark", 0.9, 1 + 0.05 * Math.min(combo, 8));
+  } else if (p.kind === SHARD) {
+    addSp(1); spRun++;
+    burst(p.x, p.y, [120, 230, 255], 24, 22);
+    Sound.play("milestone", 0.9, 1.3); floater("+1 skill point", SHARD_C);
+  } else activate(p.kind);
+  buzz(10);
+}
+
+function activate(kind) {
+  if (kind === PU_COMET) cometT = 3;
+  else if (kind === PU_MAGNET) magnetT = 10;
+  else if (kind === PU_BUBBLE) shield = true;
+  else if (kind === PU_SLOW) slowT = 5;
+  const c = PU_RGB[kind] || [255, 179, 71];
+  burst(x, y, c, 20, 20); Sound.play("boost", 0.8, 1.2);
+  floater(PU_NAMES[kind] || "", rgba(c[0], c[1], c[2], 1));
+}
+
+function grab(a) {
+  const dist = Math.hypot(ax(a) - x, a.y - y);
+  if (st === "PLAY") {
+    if (airborne && t - lastRelease < comboWin) {
+      combo++; bestCombo = Math.max(bestCombo, combo);
+      if (combo >= 2) bonusPts += combo;
+    } else combo = 0;
+  }
+  att = a; attT = 0; ctrl = false; airborne = false;
+  ropeL = dist; zipTo = Math.max(LMIN, ropeL * 0.45);
+  if (dist > 28) shake = Math.max(shake, (dist - 28) / 12);
+  Sound.play("grab", 0.8, 0.8 + dist / 80); buzz(8);
+  if (tut === 0) { tut = 1; tutT = 0; }
+}
+
+function release() {
+  holding = false; att2 = null;
+  const a = att; if (!a) return;
+  lastAnchor = a; lastAnchorUntil = t + 0.4; att = null; airborne = true; lastRelease = t;
+  const k = a.kind === BOOST ? flingMul + 0.22 : flingMul;
+  vx *= k; vy *= k;
+  if (a.kind === BOOST) { burst(x, y, [120, 255, 170], 14, 20); Sound.play("boost"); }
+  else Sound.play("release", 0.6);
+  if (tut === 2) { tut = 3; store.set("tutDone", true); }
+}
+
+function dash() {
+  dashCd = DASH_COOLDOWN; vy = Math.min(vy, 0) - 140; vx *= 0.7;
+  burst(x, y, [255, 230, 150], 16, 20); Sound.play("boost", 0.8, 1.4); buzz(15);
+}
+
+function die() {
+  go("OVER"); att = null; att2 = null; holding = false;
+  burst(x, y, [255, 179, 71], 40, 30); shake = 2.5;
+  Sound.rumble(0); Sound.play("death"); buzz(60);
+  const m = meters();
+  if (m > maxReached(diff)) store.set(key("maxM_" + diff), m);
+  const prev = bestScore(diff), s = score();
+  newBest = s > prev;
+  const e = { score: s, meters: m, sparks: sparkCount, startM, day: Date.now() };
+  lastRank = saveScore(e);
+  if (newBest) {
+    record();
+    const g = { seed, startM, score: s, meters: m, data: rec.slice(0, recN) };
+    g.n = g.data.length / 4;
+    saveGhost(diff, g); ghost = g;
+  }
+}
+
+function burst(px, py, c, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const ang = fx.nextFloat() * 6.283, s = speed * (0.3 + fx.nextFloat());
+    particles.push({ x: px, y: py, vx: Math.cos(ang) * s, vy: Math.sin(ang) * s, life: 0.4 + fx.nextFloat() * 0.5, c });
+  }
+}
+
+function go(s) { st = s; stT = 0; }
+
+function startRun() {
+  store.set("diff", diff); store.set("ascent", ascent);
+  maxAtStart = maxReached(diff);
+  ghost = loadGhost(diff);
+  ghostOn = racing && !!ghost;
+  if (ghostOn) { startM = ghost.startM; resetWorld(startM, ghost.seed); } else resetWorld(startM);
+  go("PLAY"); vy = -150;
+  if (ascent && devStartPu > 0) activate(PU_COMET + devStartPu - 1);
+  burst(x, y, [255, 179, 71], 16, 20); Sound.play("boost", 0.7); buzz(10);
+}
+
+function toMenu() {
+  Sound.rumble(0); menuGhost = loadGhost(diff);
+  startM = Math.min(startM, maxStart()); setupDemo(); go("MENU");
+}
+function refreshMode() { menuGhost = loadGhost(diff); startM = Math.min(startM, maxStart()); scoresTab = diff; }
+function pause() { if (st === "PLAY") { holding = false; go("PAUSE"); } Sound.rumble(0); }
+
+function update(dt) {
+  stT += dt; titleTapT += dt; shake = Math.max(0, shake - dt * 4);
+  if (st === "PLAY") {
+    const simDt = slowT > 0 ? dt * 0.5 : dt;
+    if (slowT > 0) slowT -= dt;
+    acc += simDt;
+    while (acc >= STEP && st === "PLAY") { acc -= STEP; step(STEP, false); }
+    trail[trailHead * 2] = x; trail[trailHead * 2 + 1] = y;
+    trailHead = (trailHead + 1) % TRAIL; trailN = Math.min(trailN + 1, TRAIL);
+    generate();
+    const gap = voidY - y;
+    Sound.rumble(st === "PLAY" && gap < 80 ? (1 - gap / 80) * 0.8 : 0);
+    if (tut === 1) { tutT += dt; if (tutT > 3.5) { tut = 2; tutT = 0; } }
+  } else if (st === "MENU" || st === "SCORES" || st === "SKILLS" || st === "DEV") {
+    acc += dt;
+    while (acc >= STEP) { acc -= STEP; step(STEP, true); }
+    trailN = 0;
+  } else { acc = 0; if (st === "OVER") t += dt; }
+  const viewH = Hpx / sc, want = y - viewH * 0.58, k = 1 - Math.exp(-dt * 5);
+  camY += (want - camY) * k;
+  const wantX = Math.min(Math.max(0, x - W * 0.82), x - W * 0.18);
+  camX += (wantX - camX) * k;
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const fl of floaters) { fl.y -= 8 * dt; fl.life -= dt; }
+  floaters = floaters.filter(fl => fl.life > 0);
+}
+
+// ============================================================ input
+const hit = (px, py) => { for (let i = buttons.length - 1; i >= 0; i--) { const b = buttons[i]; if (px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h) return b; } return null; };
+let activePointers = new Set();
+
+cv.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  Sound.unlock();
+  activePointers.add(e.pointerId);
+  const px = e.clientX, py = e.clientY;
+  if (activePointers.size === 1) {
+    primaryId = e.pointerId;
+    if (st === "PLAY") {
+      const b = hit(px, py);
+      if (b) b.action();
+      else {
+        if (sk("dash") > 0 && !att && dashCd <= 0 && t - lastDownT < 0.3) dash();
+        lastDownT = t; holding = true; touchX = px; touchY = py; downX = px;
+      }
+    } else if (stT > 0.25) {
+      const b = hit(px, py);
+      if (b) { Sound.play("click"); buzz(5); b.action(); }
+    }
+  } else if (st === "PLAY" && sk("twin") > 0 && att && !att2) {
+    const b = target(att);
+    if (b) { att2 = b; rope2L = Math.hypot(ax(b) - x, b.y - y); Sound.play("grab", 0.7, 1.3); buzz(8); }
+  }
+}, { passive: false });
+cv.addEventListener("pointermove", e => {
+  if (e.pointerId === primaryId) { touchX = e.clientX; touchY = e.clientY; }
+}, { passive: true });
+function pointerEnd(e) {
+  activePointers.delete(e.pointerId);
+  if (st !== "PLAY") return;
+  if (e.pointerId === primaryId) { release(); primaryId = -1; }
+  else att2 = null;
+}
+cv.addEventListener("pointerup", pointerEnd);
+cv.addEventListener("pointercancel", pointerEnd);
+cv.addEventListener("contextmenu", e => e.preventDefault());
+document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" || e.key === "p") {
+    if (st === "PLAY") pause(); else if (st === "PAUSE") go("PLAY");
+    else if (st !== "MENU") toMenu();
+  }
+});
+
+// ============================================================ drawing helpers
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  Wpx = window.innerWidth; Hpx = window.innerHeight;
+  cv.width = Math.round(Wpx * dpr); cv.height = Math.round(Hpx * dpr);
+  sc = Wpx / W;
+}
+window.addEventListener("resize", resize);
+
+const smooth = (e0, e1, v) => { const u = Math.max(0, Math.min(1, (v - e0) / (e1 - e0))); return u * u * (3 - 2 * u); };
+const mix = (a, b, u) => a.map((v, i) => v + (b[i] - v) * u);
+
+function label(s, px, py, size, color, bold = false, align = "center") {
+  ctx.font = `${bold ? 700 : 400} ${size}px system-ui,-apple-system,Segoe UI,Roboto,sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = "alphabetic"; ctx.fillStyle = color;
+  ctx.fillText(s, px, py);
+}
+function rrect(px, py, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(px, py, w, h, r) : ctx.rect(px, py, w, h); }
+function button(px, py, w, h, s, opt, action) {
+  const o = Object.assign({ primary: false, selected: false, enabled: true, size: 17 }, opt || {});
+  rrect(px, py, w, h, 14);
+  if (o.primary) { ctx.fillStyle = o.enabled ? WARM : "rgba(255,179,71,0.3)"; ctx.fill(); }
+  else if (o.selected) { ctx.fillStyle = "rgba(255,179,71,0.27)"; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = WARM; ctx.stroke(); }
+  else { ctx.fillStyle = "rgba(255,255,255,0.16)"; ctx.fill(); }
+  const col = o.primary ? "rgb(40,20,4)" : !o.enabled ? "rgba(246,240,230,0.35)" : INK;
+  label(s, px + w / 2, py + h / 2 + o.size * 0.36, o.size, col, o.primary || o.selected);
+  if (o.enabled && action) buttons.push({ x: px, y: py, w, h, action });
+}
+function panel(l, t0, r, b) { rrect(l, t0, r - l, b - t0, 24); ctx.fillStyle = PANEL; ctx.fill(); }
+function dim(a) { ctx.fillStyle = `rgba(6,4,16,${a})`; ctx.fillRect(0, 0, Wpx, Hpx); }
+function starShape(cx, cy, s) {
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const r = i % 2 === 0 ? s * 1.6 : s * 0.45, ang = i * 0.7854 - 1.5708;
+    const px = cx + Math.cos(ang) * r, py = cy + Math.sin(ang) * r;
+    i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+}
+function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); }
+function circle(cx, cy, r, fill = true) { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2); fill ? ctx.fill() : ctx.stroke(); }
+
+// ============================================================ sky and world
+function drawSky() {
+  const m = -camY / UPM;
+  let i = 0; while (i < SKY_M.length - 2 && m > SKY_M[i + 1]) i++;
+  const u = Math.max(0, Math.min(1, (m - SKY_M[i]) / (SKY_M[i + 1] - SKY_M[i])));
+  const g = ctx.createLinearGradient(0, 0, 0, Hpx);
+  [0, 0.5, 1].forEach((p, k) => { const c = mix(SKY[i][k], SKY[i + 1][k], u); g.addColorStop(p, rgba(c[0], c[1], c[2], 1)); });
+  ctx.fillStyle = g; ctx.fillRect(0, 0, Wpx, Hpx);
+  const aur = smooth(330, 470, m) * (1 - smooth(750, 950, m));
+  if (aur > 0.01) {
+    ctx.lineCap = "round";
+    for (let k = 0; k < 3; k++) {
+      const base = Hpx * (0.18 + k * 0.13);
+      ctx.beginPath(); ctx.moveTo(0, base);
+      for (let px = 0; px <= Wpx; px += 12) ctx.lineTo(px, base + Math.sin(px / Wpx * 6 + t * (0.4 + k * 0.15) + k) * 30);
+      ctx.lineWidth = 26 - k * 6;
+      ctx.strokeStyle = k === 1 ? rgba(190, 110, 255, 0.16 * aur) : rgba(90, 255, 170, 0.18 * aur);
+      ctx.stroke();
+    }
+  }
+  const neb = smooth(700, 1000, m);
+  if (neb > 0.01) {
+    const rg = ctx.createRadialGradient(Wpx * 0.7, Hpx * 0.3, 0, Wpx * 0.7, Hpx * 0.3, Wpx * 0.6);
+    rg.addColorStop(0, rgba(140, 60, 200, 0.24 * neb)); rg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, Wpx, Hpx);
+  }
+  const boost = 0.5 + 0.5 * smooth(100, 600, m);
+  for (let k = 0; k < 200; k++) {
+    const s = stars[k], depth = 0.15 + s[2] * 0.35;
+    const sy = ((s[1] * Hpx - camY * sc * depth) % Hpx + Hpx) % Hpx;
+    const sx = ((s[0] * Wpx - camX * sc * depth) % Wpx + Wpx) % Wpx;
+    const tw = 0.5 + 0.5 * Math.sin(t * (1 + s[2] * 3) + k);
+    ctx.fillStyle = rgba(255, 255, 255, ((40 + 150 * s[2] * tw) * boost) / 255);
+    circle(sx, sy, (0.6 + s[2]) * 0.7);
+  }
+}
+
+function ghostAt(tt) {
+  const g = ghost; if (!g || g.n < 2) return false;
+  const fi = tt / GHOST_DT, i = Math.floor(fi);
+  if (i >= g.n - 1) { for (let k = 0; k < 4; k++) gs[k] = g.data[(g.n - 1) * 4 + k]; return false; }
+  const u = fi - i;
+  for (let k = 0; k < 4; k++) {
+    const a = g.data[i * 4 + k], b = g.data[(i + 1) * 4 + k];
+    gs[k] = (isNaN(a) || isNaN(b)) ? a : a + (b - a) * u;
+  }
+  return true;
+}
+
+function drawWorld() {
+  const viewH = Hpx / sc, top = camY - 10, bottom = camY + viewH + 10;
+  const inRun = st === "PLAY" || st === "PAUSE" || st === "OVER";
+  ctx.lineCap = "round";
+
+  if (inRun) {
+    ctx.font = "400 3px system-ui,sans-serif"; ctx.textAlign = "left";
+    let mm = Math.floor(Math.floor(-bottom / UPM) / 100) * 100;
+    while (mm * UPM < -top) {
+      const my = -mm * UPM;
+      if (mm > 0 && my >= top && my <= bottom) {
+        ctx.lineWidth = 0.25; ctx.strokeStyle = "rgba(255,255,255,0.18)";
+        for (let sx = camX; sx < camX + W; sx += 4) line(sx, my, sx + 2, my);
+        ctx.fillStyle = "rgba(255,255,255,0.35)"; ctx.fillText(mm + " m", camX + 2, my - 1);
+      }
+      mm += 100;
+    }
+    const bm = maxReached(diff);
+    if (bm > 0) {
+      const by = -bm * UPM;
+      if (by >= top && by <= bottom) {
+        ctx.lineWidth = 0.4; ctx.strokeStyle = "rgba(255,179,71,0.6)"; line(camX, by, camX + W, by);
+        ctx.fillStyle = WARM; ctx.textAlign = "right"; ctx.fillText("best " + bm + " m", camX + W - 2, by - 1);
+      }
+    }
+  }
+
+  if (st === "PLAY" && !att && cometT <= 0) {
+    ctx.lineWidth = 0.3; ctx.strokeStyle = rgba(255, 220, 160, holding ? 0.27 : 0.11);
+    circle(x, y, range, false);
+  }
+  const tgt = (st === "PLAY" && !att) ? target(null) : null;
+
+  for (const a of anchors) {
+    if (a.y < top || a.y > bottom || a.broken) continue;
+    const axv = ax(a);
+    const col = a.kind === MOVER ? [140, 210, 255] : a.kind === FRAGILE ? [255, 150, 100] : a.kind === BOOST ? [120, 255, 170] : [255, 255, 255];
+    if (a.kind === MOVER) { ctx.lineWidth = 0.25; ctx.strokeStyle = "rgba(140,210,255,0.16)"; line(a.bx - a.amp, a.y, a.bx + a.amp, a.y); }
+    let s = 1.6 + 0.25 * Math.sin(t * 3 + a.y);
+    if (a === att && a.kind === FRAGILE) s *= 1 + 0.3 * Math.sin(attT * 40);
+    ctx.fillStyle = rgba(col[0], col[1], col[2], 0.24); circle(axv, a.y, s * 2.4);
+    ctx.fillStyle = rgba(col[0], col[1], col[2], 1); starShape(axv, a.y, s);
+    if (a === tgt) { ctx.lineWidth = 0.4; ctx.strokeStyle = "rgba(255,230,170,0.8)"; circle(axv, a.y, 3.6 + 0.5 * Math.sin(t * 8), false); }
+  }
+
+  if (inRun) for (const p of pickups) {
+    if (p.taken || p.y < top || p.y > bottom) continue;
+    if (p.kind === SPARK) {
+      const q = 0.8 + 0.2 * Math.sin(t * 5 + p.x);
+      ctx.fillStyle = "rgba(255,220,120,0.27)"; circle(p.x, p.y, 2.4 * q);
+      ctx.fillStyle = "rgb(255,230,150)"; circle(p.x, p.y, 1.1 * q);
+    } else if (p.kind === SHARD) {
+      const q = 1 + 0.15 * Math.sin(t * 4);
+      ctx.fillStyle = "rgba(120,230,255,0.27)"; circle(p.x, p.y, 4.5 * q);
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(t * 1.05);
+      ctx.beginPath(); ctx.moveTo(0, -2.6 * q); ctx.lineTo(1.5 * q, 0); ctx.lineTo(0, 2.6 * q); ctx.lineTo(-1.5 * q, 0); ctx.closePath();
+      ctx.fillStyle = SHARD_C; ctx.fill(); ctx.restore();
+    } else {
+      const c = PU_RGB[p.kind] || [255, 179, 71], q = 1 + 0.12 * Math.sin(t * 6);
+      ctx.fillStyle = rgba(c[0], c[1], c[2], 0.27); circle(p.x, p.y, 3.8 * q);
+      ctx.lineWidth = 0.5; ctx.strokeStyle = rgba(c[0], c[1], c[2], 1); circle(p.x, p.y, 2.4 * q, false);
+      ctx.font = "700 2.6px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.fillStyle = rgba(c[0], c[1], c[2], 1);
+      ctx.fillText(p.kind === PU_COMET ? "C" : p.kind === PU_MAGNET ? "M" : p.kind === PU_BUBBLE ? "B" : "S", p.x, p.y + 0.9);
+    }
+  }
+
+  if (att) {
+    const a = ax(att);
+    ctx.lineWidth = 0.9; ctx.strokeStyle = rgba(255, 200, 120, ctrl ? 0.35 : 0.21); line(a, att.y, x, y);
+    ctx.lineWidth = 0.35; ctx.strokeStyle = "rgb(255,236,200)"; line(a, att.y, x, y);
+  }
+  if (att2) {
+    const a = ax(att2);
+    ctx.lineWidth = 0.8; ctx.strokeStyle = "rgba(120,230,255,0.35)"; line(a, att2.y, x, y);
+    ctx.lineWidth = 0.3; ctx.strokeStyle = "rgb(200,245,255)"; line(a, att2.y, x, y);
+  }
+
+  if (trailN > 1) {
+    const start = (trailHead - trailN + TRAIL) % TRAIL, hot = combo >= 2;
+    for (let i = 1; i < trailN; i++) {
+      const p = (start + i - 1) % TRAIL, q = (start + i) % TRAIL, u = i / trailN;
+      ctx.lineWidth = 0.3 + 1.6 * u;
+      ctx.strokeStyle = cometT > 0 ? rgba(255, 120, 80, 0.63 * u) : hot ? rgba(255, 120, 200, 0.55 * u) : rgba(255, 179, 71, 0.47 * u);
+      line(trail[p * 2], trail[p * 2 + 1], trail[q * 2], trail[q * 2 + 1]);
+    }
+  }
+
+  if (inRun && ghostOn) {
+    const alive = ghostAt(t), gx = gs[0], gy = gs[1];
+    if (alive) {
+      if (!isNaN(gs[2])) { ctx.lineWidth = 0.3; ctx.strokeStyle = "rgba(150,220,255,0.35)"; line(gs[2], gs[3], gx, gy); }
+      ctx.fillStyle = "rgba(150,220,255,0.2)"; circle(gx, gy, ORB_R * 2.2);
+      ctx.fillStyle = "rgba(190,235,255,0.6)"; circle(gx, gy, ORB_R);
+    } else {
+      ctx.lineWidth = 0.35; ctx.strokeStyle = "rgba(150,220,255,0.47)";
+      line(gx - 2, gy - 2, gx + 2, gy + 2); line(gx - 2, gy + 2, gx + 2, gy - 2);
+      ctx.font = "400 3px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.fillStyle = "rgba(170,225,255,0.55)";
+      ctx.fillText("ghost fell", gx, gy - 3);
+    }
+  }
+
+  if (st !== "OVER") {
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, ORB_R * 4);
+    glow.addColorStop(0, "rgba(255,179,71,0.6)"); glow.addColorStop(1, "rgba(255,179,71,0)");
+    ctx.fillStyle = glow; circle(x, y, ORB_R * 4);
+    ctx.fillStyle = WARM; circle(x, y, ORB_R);
+    ctx.fillStyle = "rgb(255,241,201)"; circle(x - 0.7, y - 0.7, ORB_R * 0.45);
+    if (shield) { ctx.lineWidth = 0.4; ctx.strokeStyle = "rgba(140,220,255,0.7)"; circle(x, y, ORB_R * 2.1 + 0.3 * Math.sin(t * 6), false); }
+    if (magnetT > 0) { ctx.lineWidth = 0.25; ctx.strokeStyle = "rgba(255,220,90,0.24)"; circle(x, y, 32 * ((t * 0.8) % 1), false); }
+  }
+
+  for (const p of particles) {
+    ctx.fillStyle = rgba(p.c[0], p.c[1], p.c[2], Math.min(1, p.life * 2)); circle(p.x, p.y, 0.6);
+  }
+  ctx.font = "700 3.4px system-ui,sans-serif"; ctx.textAlign = "center";
+  for (const fl of floaters) {
+    ctx.globalAlpha = Math.min(1, fl.life); ctx.fillStyle = fl.c;
+    ctx.fillText(fl.s, Math.min(Math.max(fl.x, camX + 15), camX + W - 15), fl.y);
+  }
+  ctx.globalAlpha = 1;
+
+  if (inRun && voidY < bottom + 20) {
+    const left = camX - 4, right = camX + W + 4;
+    const path = () => {
+      ctx.beginPath(); ctx.moveTo(left, bottom + 40);
+      for (let wx = left; wx <= right; wx += 2) ctx.lineTo(wx, voidY + Math.sin(wx * 0.15 + t * 2) * 2.2 + Math.sin(wx * 0.05 - t * 1.3) * 3);
+      ctx.lineTo(right, bottom + 40); ctx.closePath();
+    };
+    ctx.save(); ctx.translate(0, -4); path(); ctx.fillStyle = "rgba(170,60,255,0.27)"; ctx.fill(); ctx.restore();
+    path(); ctx.fillStyle = "rgba(40,8,60,0.92)"; ctx.fill();
+    ctx.lineWidth = 0.6; ctx.strokeStyle = VOIDC; ctx.stroke();
+  }
+}
+
+// ============================================================ screens
+function drawMenu() {
+  dim(0.35);
+  const cx = Wpx / 2, pad = 28, bw = Wpx - pad * 2, half = (bw - 10) / 2;
+  let yy = Math.max(Hpx * 0.08, 64);
+  label("Tether", cx, yy, 54, WARM, true);
+  buttons.push({ x: cx - 95, y: yy - 50, w: 190, h: 58, action: () => {
+    if (titleTapT > 2) titleTaps = 0;
+    titleTaps++; titleTapT = 0;
+    if (titleTaps >= 5) { titleTaps = 0; go("DEV"); }
+  } });
+  button(Wpx - 16 - 52, 20, 52, 40, Sound.enabled ? "♪" : "✕", { size: 18 }, () => { Sound.enabled = !Sound.enabled; store.set("sound", Sound.enabled); if (!Sound.enabled) Sound.rumble(0); });
+  yy += 26; label("a one-thumb climb", cx, yy, 14, MUTED);
+  yy += 18;
+  button(pad, yy, half, 46, "Classic", { selected: !ascent, size: 16 }, () => { ascent = false; store.set("ascent", false); refreshMode(); });
+  button(Wpx - pad - half, yy, half, 46, "Ascent", { selected: ascent, size: 16 }, () => { ascent = true; store.set("ascent", true); refreshMode(); });
+  yy += 64; label(ascent ? "Skills, skill points and power-ups" : "Pure skill: the original rules", cx, yy, 13, MUTED);
+  yy += 14;
+  const segW = (bw - 16) / 3;
+  for (let i = 0; i < 3; i++) button(pad + i * (segW + 8), yy, segW, 44, DIFFS[i].name, { selected: i === diff, size: 15 }, () => { diff = i; store.set("diff", diff); refreshMode(); });
+  const g = menuGhost, race = racing && !!g;
+  yy += 76; label("Start height", cx, yy, 13, MUTED);
+  yy += 10;
+  const cps = checkpoints(diff), idx = Math.max(0, cps.indexOf(startM));
+  button(pad, yy, 56, 44, "‹", { enabled: !race && idx > 0, size: 24 }, () => { startM = cps[idx - 1]; });
+  button(Wpx - pad - 56, yy, 56, 44, "›", { enabled: !race && idx < cps.length - 1, size: 24 }, () => { startM = cps[idx + 1]; });
+  label((race ? g.startM : startM) + " m", cx, yy + 30, 21, INK, true);
+  yy += 64;
+  label(race ? "Racing the ghost starts where it started" : cps.length === 1 ? "Reach 100 m to unlock checkpoints" : "Checkpoints unlock every 100 m you reach", cx, yy, 12, MUTED);
+  yy += 12;
+  if (!g) button(pad, yy, bw, 44, "Ghost: set a best score to record one", { enabled: false, size: 13 });
+  else button(pad, yy, bw, 44, racing ? `Racing ghost of best (${g.score} pts, ${g.meters} m)` : "Race ghost of best: off", { selected: racing, size: 13 }, () => { racing = !racing; store.set("race", racing); });
+  yy += 60;
+  button(pad, yy, bw, 58, "Climb", { primary: true, size: 21 }, startRun);
+  yy += 68;
+  button(pad, yy, half, 48, "High scores", { size: 15 }, () => { scoresTab = diff; go("SCORES"); });
+  button(Wpx - pad - half, yy, half, 48, sp > 0 ? `Skills · ${sp} SP` : "Skills", { selected: sp > 0 && ascent, size: 15 }, () => go("SKILLS"));
+  label(`best ${bestScore(diff)} · ${ascent ? "Ascent" : "Classic"} ${DIFFS[diff].name} · v${VERSION}`, cx, Hpx - 20, 12, MUTED);
+}
+
+function drawSkills() {
+  dim(0.6);
+  const pad = 16;
+  let yy = 50;
+  label("Skill tree", pad + 4, yy, 28, WARM, true, "left");
+  label(`${sp} SP${devFree ? " · free" : ""}`, Wpx - pad - 4, yy, 20, SHARD_C, true, "right");
+  yy += 22; label("Skills only apply in Ascent mode", pad + 4, yy, 12, MUTED, false, "left");
+  yy += 14;
+  const segW = (Wpx - pad * 2 - 16) / 3;
+  for (let i = 0; i < 3; i++) button(pad + i * (segW + 8), yy, segW, 42, BRANCHES[i], { selected: i === skillTab, size: 15 }, () => { skillTab = i; });
+  yy += 56;
+  const list = SKILLS.filter(s => s.branch === skillTab), footer = 64;
+  const cardH = Math.min(92, (Hpx - yy - footer - 12) / list.length - 8);
+  list.forEach((s, i) => {
+    const top = yy + i * (cardH + 8), r = rank(s.id), open = unlocked(s);
+    if (i > 0) { ctx.lineWidth = 3; ctx.strokeStyle = rank(list[i - 1].id) > 0 ? "rgba(255,179,71,0.63)" : "rgba(255,255,255,0.24)"; line(pad + 28, top - 8, pad + 28, top); }
+    rrect(pad, top, Wpx - pad * 2, cardH, 16); ctx.fillStyle = s.keystone ? "rgba(40,26,64,0.92)" : PANEL; ctx.fill();
+    if (s.keystone) { ctx.lineWidth = 1.5; ctx.strokeStyle = r > 0 ? WARM : "rgba(255,179,71,0.47)"; ctx.stroke(); }
+    label((s.keystone ? "★ " : "") + s.name, pad + 16, top + 26, 16, !open ? MUTED : r > 0 ? WARM : INK, true, "left");
+    label(open ? s.desc : `Needs 1 rank in every other ${BRANCHES[s.branch]} skill`, pad + 16, top + 46, 12, MUTED, false, "left");
+    for (let k = 0; k < s.max; k++) { ctx.fillStyle = k < r ? WARM : "rgba(255,255,255,0.24)"; circle(pad + 22 + k * 16, top + cardH - 16, 5); }
+    const bx = Wpx - pad - 92, by = top + cardH / 2 - 20;
+    if (r >= s.max) label("Maxed", bx + 40, by + 25, 14, WARM, true);
+    else {
+      const c = cost(s, r + 1), can = open && sp >= c;
+      button(bx, by, 80, 40, c === 0 ? "Free" : `${c} SP`, { primary: can, enabled: can, size: 14 }, () => buy(s));
+    }
+  });
+  const by = Hpx - footer, half = (Wpx - pad * 2 - 10) / 2;
+  button(pad, by, half, 48, "Back", {}, toMenu);
+  button(Wpx - pad - half, by, half, 48, "Reset (refund)", { size: 15 }, respec);
+}
+
+function drawDev() {
+  dim(0.67);
+  const pad = 20, bh = 46, gap = 8, half = (Wpx - pad * 2 - 10) / 2;
+  let yy = 52;
+  label("Developer menu", pad, yy, 26, "rgb(255,120,120)", true, "left");
+  yy += 22; label(`Testing tools · ${sp} SP`, pad, yy, 13, MUTED, false, "left");
+  yy += 16;
+  const row = (l, la, r, ra) => { button(pad, yy, half, bh, l, { size: 14 }, la); button(Wpx - pad - half, yy, half, bh, r, { size: 14 }, ra); yy += bh + gap; };
+  const wide = (s, sel, a) => { button(pad, yy, Wpx - pad * 2, bh, s, { selected: sel, size: 14 }, a); yy += bh + gap; };
+  row("+1 skill point", () => addSp(1), "+10 skill points", () => addSp(10));
+  row("Remove all SP", () => addSp(-sp), "Max all skills", () => SKILLS.forEach(s => setRank(s.id, s.max)));
+  wide("Reset all skills (no refund)", false, () => SKILLS.forEach(s => setRank(s.id, 0)));
+  wide(devFree ? "Free upgrades: ON" : "Free upgrades: off", devFree, () => { devFree = !devFree; store.set("dev_free", devFree); });
+  const puName = devStartPu === 0 ? "none" : PU_NAMES[PU_COMET + devStartPu - 1];
+  wide(`Start Ascent runs with: ${puName}`, devStartPu > 0, () => { devStartPu = (devStartPu + 1) % 5; store.set("dev_pu", devStartPu); });
+  const modeName = ascent ? "Ascent" : "Classic";
+  wide(`Unlock checkpoints to 1000 m (${modeName} ${DIFFS[diff].name})`, false, () => store.set(key("maxM_" + diff), Math.max(1000, maxReached(diff))));
+  wide(`Clear scores & ghost (${modeName} ${DIFFS[diff].name})`, false, () => {
+    store.del(key("scores_" + diff)); store.del(key("maxM_" + diff)); store.del(key("ghost_" + diff)); refreshMode(); startM = 0;
+  });
+  wide("Replay tutorial", false, () => { tut = 0; store.set("tutDone", false); });
+  button(pad, Hpx - 72, Wpx - pad * 2, 48, "Back", { primary: true }, toMenu);
+}
+
+function drawScores() {
+  dim(0.47);
+  const pad = 20, cx = Wpx / 2;
+  panel(pad, Hpx * 0.08, Wpx - pad, Hpx - 24);
+  let yy = Hpx * 0.08 + 48;
+  label("High scores", cx, yy, 28, WARM, true);
+  yy += 20; label(ascent ? "Ascent mode" : "Classic mode", cx, yy, 13, MUTED);
+  yy += 12;
+  const segW = (Wpx - pad * 4 - 16) / 3;
+  for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 44, DIFFS[i].name, { selected: i === scoresTab, size: 15 }, () => { scoresTab = i; });
+  yy += 76;
+  const list = loadScores(scoresTab), lx = pad * 2, rx = Wpx - pad * 2;
+  if (!list.length) label(`No climbs yet on ${DIFFS[scoresTab].name}`, cx, yy + 20, 16, MUTED);
+  else {
+    label("#", lx, yy, 12, MUTED, false, "left"); label("score", lx + 34, yy, 12, MUTED, false, "left");
+    label("height · sparks", cx + 20, yy, 12, MUTED); label("date", rx, yy, 12, MUTED, false, "right");
+    yy += 30;
+    const rowH = Math.min(42, Hpx * 0.58 / 10);
+    list.forEach((e, i) => {
+      const col = i === 0 ? WARM : INK;
+      label(String(i + 1), lx, yy, 16, col, i === 0, "left");
+      label(String(e.score), lx + 34, yy, 18, col, true, "left");
+      label(`${e.meters} m${e.startM > 0 ? ` (from ${e.startM})` : ""} · ✦${e.sparks}`, cx + 20, yy, 13, MUTED);
+      label(new Date(e.day).toLocaleDateString(undefined, { month: "short", day: "numeric" }), rx, yy, 13, MUTED, false, "right");
+      yy += rowH;
+    });
+  }
+  button(pad * 2, Hpx - 100, Wpx - pad * 4, 52, "Back", {}, toMenu);
+}
+
+function drawHud() {
+  const pad = 18;
+  label(meters() + " m", pad, 44, 26, INK, true, "left");
+  label(`${ascent ? "Ascent " : ""}${DIFFS[diff].name} · best ${maxReached(diff)} m`, pad, 64, 13, MUTED, false, "left");
+  const prx = Wpx - pad - 44;
+  rrect(prx, 22, 44, 44, 12); ctx.fillStyle = "rgba(255,255,255,0.2)"; ctx.fill();
+  ctx.fillStyle = INK; ctx.fillRect(prx + 15, 36, 4, 16); ctx.fillRect(prx + 25, 36, 4, 16);
+  if (st === "PLAY") buttons.push({ x: prx, y: 22, w: 44, h: 44, action: pause });
+  label("✦ " + sparkCount, Wpx - pad - 56, 50, 20, "rgb(255,230,150)", true, "right");
+  if (ascent && spRun > 0) label(`+${spRun} SP`, Wpx - pad - 56, 70, 13, SHARD_C, true, "right");
+
+  let row = 104;
+  if (ghostOn && (st === "PLAY" || st === "PAUSE")) {
+    const alive = ghostAt(t), gm = Math.floor(-gs[1] / UPM), mine = Math.floor(-y / UPM);
+    let msg, col;
+    if (!alive) { msg = `ghost fell at ${ghost ? ghost.meters : gm} m`; col = "rgb(170,225,255)"; }
+    else if (mine >= gm) { msg = `ghost  +${mine - gm} m ahead`; col = "rgb(130,255,180)"; }
+    else { msg = `ghost  ${mine - gm} m behind`; col = "rgb(255,150,190)"; }
+    label(msg, Wpx / 2, 80, 15, col, true);
+    if (alive) {
+      const syG = (gs[1] - camY) * sc, sxG = Math.min(Math.max((gs[0] - camX) * sc, 20), Wpx - 20);
+      const edge = syG < 0 ? 96 : syG > Hpx ? Hpx - 60 : -1;
+      if (edge > 0) {
+        const h = syG < 0 ? -10 : 10;
+        ctx.beginPath(); ctx.moveTo(sxG, edge + h); ctx.lineTo(sxG - 9, edge); ctx.lineTo(sxG + 9, edge); ctx.closePath();
+        ctx.fillStyle = "rgba(170,225,255,0.8)"; ctx.fill();
+      }
+    }
+  }
+  if (combo >= 2 && st === "PLAY") {
+    label(`combo ×${mult().toFixed(2)}`, Wpx / 2, row, 18 * (1 + 0.08 * Math.sin(t * 10)), "rgb(255,140,210)", true);
+    row += 24;
+  }
+  const active = [];
+  if (cometT > 0) active.push(`Comet ${cometT.toFixed(1)}s`);
+  if (magnetT > 0) active.push(`Magnet ${magnetT.toFixed(1)}s`);
+  if (slowT > 0) active.push(`Slow-mo ${slowT.toFixed(1)}s`);
+  if (shield) active.push("Bubble");
+  if (windLeft) active.push("Second Wind ready");
+  if (sk("dash") > 0) active.push(dashCd > 0 ? `Dash ${dashCd.toFixed(1)}s` : "Dash ready");
+  if (active.length && (st === "PLAY" || st === "PAUSE")) label(active.join("   "), Wpx / 2, row, 13, "rgb(255,230,150)", true);
+  const gap = voidY - y;
+  if (st === "PLAY" && gap < 60) label("the void is rising", Wpx / 2, Hpx - 28, 15, rgba(220, 150, 255, 1 - gap / 60));
+}
+
+function drawTutorial() {
+  if (tut >= 3) return;
+  const msg = tut === 0 ? "Hold anywhere to grab a star" : tut === 1 ? "Keep holding: slide up to reel in, down to let out" : "Let go near the top of a swing to fling upward";
+  const cy = Hpx * 0.82;
+  rrect(24, cy - 34, Wpx - 48, 104, 18); ctx.fillStyle = "rgba(10,8,24,0.67)"; ctx.fill();
+  label(msg, Wpx / 2, cy, 15, INK, true);
+  const fy = cy + 36 + (tut === 1 ? Math.sin(t * 3) * 12 : 0);
+  const press = tut === 0 ? 0.5 + 0.5 * Math.sin(t * 4) : tut === 2 ? 1 - (t % 1.2) / 1.2 : 1;
+  ctx.fillStyle = rgba(255, 220, 170, (90 + 120 * press) / 255); circle(Wpx / 2, fy, 10 + 4 * press);
+  ctx.lineWidth = 2; ctx.strokeStyle = rgba(255, 220, 170, 160 * press / 255); circle(Wpx / 2, fy, 18 + 6 * (1 - press), false);
+}
+
+function drawPause() {
+  dim(0.55);
+  const pad = 32, top = Hpx * 0.3;
+  panel(pad, top, Wpx - pad, top + 250);
+  label("Paused", Wpx / 2, top + 60, 34, INK, true);
+  label(`${meters()} m · score ${score()}`, Wpx / 2, top + 92, 15, MUTED);
+  button(pad + 20, top + 116, Wpx - pad * 2 - 40, 54, "Resume", { primary: true }, () => go("PLAY"));
+  button(pad + 20, top + 180, Wpx - pad * 2 - 40, 50, "Quit to menu", {}, toMenu);
+}
+
+function drawOver() {
+  const pad = 28, top = Hpx * 0.2, extra = ascent ? 26 : 0, cx = Wpx / 2;
+  panel(pad, top, Wpx - pad, top + 380 + extra);
+  label("Swallowed", cx, top + 56, 34, VOIDC, true);
+  label(`${ascent ? "Ascent · " : ""}${DIFFS[diff].name}${startM > 0 ? ` · from ${startM} m` : ""}`, cx, top + 82, 14, MUTED);
+  label(String(score()), cx, top + 146, 54, WARM, true);
+  const note = newBest && ghostOn ? "You beat your ghost! New best" : newBest ? "New best!" : lastRank > 0 ? `High score #${lastRank}` : `Best ${bestScore(diff)}`;
+  label(note, cx, top + 174, 15, newBest || lastRank > 0 ? WARM : MUTED, newBest);
+  label(`${meters()} m · ✦ ${sparkCount} · best combo ${bestCombo}`, cx, top + 210, 14, INK);
+  if (ascent) label(spRun > 0 ? `+${spRun} skill point${spRun > 1 ? "s" : ""} · ${sp} to spend` : `${sp} skill points to spend`, cx, top + 236, 14, SHARD_C, spRun > 0);
+  button(pad + 20, top + 240 + extra, Wpx - pad * 2 - 40, 56, "Climb again", { primary: true }, startRun);
+  button(pad + 20, top + 306 + extra, Wpx - pad * 2 - 40, 50, "Menu", {}, toMenu);
+}
+
+function withFade(delay, fn) {
+  const a = Math.max(0, Math.min(1, (stT - delay) / 0.25));
+  ctx.globalAlpha = a; fn(); ctx.globalAlpha = 1;
+}
+
+// ============================================================ main loop
+function frame(ms) {
+  const dt = lastMs ? Math.min(0.05, (ms - lastMs) / 1000) : 0;
+  lastMs = ms;
+  update(dt);
+  buttons = [];
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawSky();
+  ctx.save();
+  if (shake > 0) ctx.translate((fx.nextFloat() - 0.5) * shake * 6, (fx.nextFloat() - 0.5) * shake * 6);
+  ctx.scale(sc, sc); ctx.translate(-camX, -camY);
+  drawWorld();
+  ctx.restore();
+  if (st === "PLAY") { drawHud(); drawTutorial(); }
+  else if (st === "PAUSE") { drawHud(); withFade(0, drawPause); }
+  else if (st === "OVER") { if (stT > 0.6) withFade(0.6, drawOver); }
+  else if (st === "MENU") withFade(0, drawMenu);
+  else if (st === "SCORES") withFade(0, drawScores);
+  else if (st === "SKILLS") withFade(0, drawSkills);
+  else if (st === "DEV") withFade(0, drawDev);
+  requestAnimationFrame(frame);
+}
+
+resize();
+menuGhost = loadGhost(diff);
+startM = maxStart();
+setupDemo();
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>

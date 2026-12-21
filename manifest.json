@@ -1,0 +1,14 @@
+{
+  "name": "Tether",
+  "short_name": "Tether",
+  "description": "A one-thumb climbing game: rope onto stars, swing, and fling yourself upward.",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#0b1e2e",
+  "theme_color": "#0b1e2e",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
