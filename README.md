@@ -17,3 +17,11 @@ Difficulty (Easy / Normal / Hard), start from any 100 m checkpoint you've reache
 per difficulty, synthesized sound effects with an on/off switch, a sky that changes with altitude
 (dusk → night → aurora → deep space), 100 m markers and a best-height line, pause, combos for quick
 regrabs, screen shake, and a first-run tutorial.
+
+## Ascent mode (v1.6)
+Classic keeps the original rules. Ascent adds skill points (rare star shards placed in risky spots,
+plus first-time 100 m milestones), a 3-branch skill tree (Rope, Momentum, Fortune, each with a
+keystone: Twin Tether, Star Dash, Second Wind) and power-ups (Comet, Magnet, Bubble, Slow-mo).
+Each mode keeps separate scores, checkpoints and ghosts.
+
+Developer menu: tap the "Tether" title on the main menu 5 times quickly.

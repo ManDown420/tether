@@ -23,6 +23,7 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -35,10 +36,13 @@ import kotlin.random.Random
 /**
  * Tether: hold to rope onto the nearest star, swing, release to fling upward.
  * World is 100 units wide; y grows downward, so climbing means y decreasing. 5 units = 1 m.
+ *
+ * Two modes: Classic (pure skill, original rules) and Ascent (skill tree, skill points,
+ * shards and power-ups). Each mode keeps its own scores, checkpoints and ghosts.
  */
 class GameView(context: Context) : View(context) {
 
-    private enum class St { MENU, SCORES, PLAY, PAUSE, OVER }
+    private enum class St { MENU, SCORES, SKILLS, DEV, PLAY, PAUSE, OVER }
     private enum class AK { NORMAL, MOVER, FRAGILE, BOOST }
 
     private class Anchor(val bx: Float, val y: Float, val kind: AK, val amp: Float, val spd: Float, val ph: Float) {
@@ -46,19 +50,25 @@ class GameView(context: Context) : View(context) {
         fun x(t: Float) = if (kind == AK.MOVER) bx + sin(t * spd + ph) * amp else bx
     }
 
-    private class Spark(val x: Float, val y: Float) {
+    /** kind: 0 spark, 1 shard (skill point), 10+ power-ups. */
+    private class Pickup(var x: Float, var y: Float, val kind: Int) {
         var taken = false
     }
 
     private class Particle(var x: Float, var y: Float, val vx: Float, val vy: Float, var life: Float, val color: Int)
+    private class Floater(val s: String, val x: Float, var y: Float, var life: Float, val color: Int)
     private class Btn(val r: RectF, val action: () -> Unit)
     private class Diff(val name: String, val voidMul: Float, val gapMul: Float, val hazardMul: Float)
     private class Entry(val score: Int, val meters: Int, val sparks: Int, val startM: Int, val day: Long)
 
-    /** A recorded run: seed + start rebuild the same sky; data holds x, y, ropeX, ropeY per sample. */
     private class Ghost(val seed: Long, val startM: Int, val score: Int, val meters: Int, val data: FloatArray) {
         val n get() = data.size / 4
     }
+
+    private class Skill(
+        val id: String, val branch: Int, val name: String, val desc: String,
+        val max: Int, val keystone: Boolean = false,
+    )
 
     companion object {
         const val W = 100f
@@ -79,12 +89,21 @@ class GameView(context: Context) : View(context) {
         const val TRAIL = 40
         const val UNITS_PER_M = 5f
         const val COMBO_WINDOW = 1.3f
-        const val GHOST_DT = 1f / 30f   // ghost sample interval
+        const val GHOST_DT = 1f / 30f
+        const val DASH_COOLDOWN = 6f
+
+        const val SPARK = 0
+        const val SHARD = 1
+        const val PU_COMET = 10
+        const val PU_MAGNET = 11
+        const val PU_BUBBLE = 12
+        const val PU_SLOW = 13
 
         val WARM = Color.rgb(255, 179, 71)
         val INK = Color.rgb(246, 240, 230)
         val MUTED = Color.rgb(176, 168, 200)
         val VOID = Color.rgb(200, 110, 255)
+        val SHARD_C = Color.rgb(120, 230, 255)
         val PANEL = Color.argb(225, 16, 12, 34)
 
         private val DIFFS = arrayOf(
@@ -93,7 +112,32 @@ class GameView(context: Context) : View(context) {
             Diff("Hard", 1.3f, 1.1f, 1.6f),
         )
 
-        // sky colours (top, middle, bottom) by height in metres
+        private val BRANCHES = arrayOf("Rope", "Momentum", "Fortune")
+
+        private val SKILLS = listOf(
+            Skill("reach", 0, "Long Reach", "Rope reaches 3 further per rank", 3),
+            Skill("reel", 0, "Quick Reel", "Reel in and let out faster", 3),
+            Skill("yank", 0, "Hard Yank", "Long grabs pull you in harder", 3),
+            Skill("slack", 0, "Featherline", "Let out more rope (+6 per rank)", 2),
+            Skill("twin", 0, "Twin Tether", "A second finger fires a second rope", 1, true),
+            Skill("pump", 1, "Power Pump", "Swings build speed faster", 3),
+            Skill("fling", 1, "Slingshot", "+4% fling speed per rank", 3),
+            Skill("air", 1, "Air Control", "Slide while airborne to drift", 2),
+            Skill("feather", 1, "Featherfall", "Caps how fast you can fall", 2),
+            Skill("dash", 1, "Star Dash", "Double-tap mid-air for an upward burst", 1, true),
+            Skill("magnet", 2, "Spark Magnet", "Bigger pickup radius", 3),
+            Skill("window", 2, "Combo Window", "+0.3 s to chain grabs", 2),
+            Skill("cap", 2, "Combo Cap", "Combos climb 1x higher per rank", 2),
+            Skill("ward", 2, "Void Ward", "Void starts lower, rises 4% slower", 3),
+            Skill("wind", 2, "Second Wind", "Once per run the void spits you back up", 1, true),
+        )
+
+        private val PU_NAMES = mapOf(PU_COMET to "Comet", PU_MAGNET to "Magnet", PU_BUBBLE to "Bubble", PU_SLOW to "Slow-mo")
+        private val PU_COLORS = mapOf(
+            PU_COMET to Color.rgb(255, 120, 80), PU_MAGNET to Color.rgb(255, 220, 90),
+            PU_BUBBLE to Color.rgb(140, 220, 255), PU_SLOW to Color.rgb(190, 150, 255),
+        )
+
         private val SKY_M = floatArrayOf(0f, 200f, 450f, 800f)
         private val SKY = arrayOf(
             intArrayOf(Color.rgb(24, 28, 70), Color.rgb(90, 50, 110), Color.rgb(210, 110, 90)),
@@ -114,49 +158,63 @@ class GameView(context: Context) : View(context) {
 
     private var st = St.MENU
     private var stT = 0f
+    private var ascent = prefs.getBoolean("ascent", false)
     private var diff = prefs.getInt("diff", 1).coerceIn(0, 2)
     private var startM = 0
     private var scoresTab = diff
-    private var seed = 0L
-    private var rnd = Random(1)          // world generation only, so a seed always rebuilds the same sky
-    private val fx = Random(System.nanoTime()) // particles and shake
-    private var racing = false           // menu toggle: race the best run's ghost
-    private var ghost: Ghost? = null
-    private var ghostOn = false          // this run is racing a ghost
-    private var rec = FloatArray(4096)
-    private var recN = 0
-    private var recT = 0f
-    private val anchors = ArrayList<Anchor>()
-    private val sparks = ArrayList<Spark>()
-    private val particles = ArrayList<Particle>()
+    private var skillTab = 0
     private val buttons = ArrayList<Btn>()
 
+    // ---- progression ----
+    private var sp = prefs.getInt("sp", 0)
+    private val ranks = HashMap<String, Int>()
+    private var devFree = prefs.getBoolean("dev_free", false)
+    private var devStartPu = prefs.getInt("dev_pu", 0)
+    private var titleTaps = 0
+    private var titleTapT = 0f
+
+    // ---- world ----
+    private var seed = 0L
+    private var rnd = Random(1)
+    private val fx = Random(System.nanoTime())
+    private val anchors = ArrayList<Anchor>()
+    private val pickups = ArrayList<Pickup>()
+    private val particles = ArrayList<Particle>()
+    private val floaters = ArrayList<Floater>()
     private var genX = 50f
     private var genY = -20f
+    private var nextShardY = 0f
+    private var nextPuY = 0f
 
-    // orb and rope
+    // ---- orb and ropes ----
     private var x = 50f
     private var y = 0f
     private var vx = 0f
     private var vy = 0f
     private var att: Anchor? = null
+    private var att2: Anchor? = null
+    private var rope2L = 0f
     private var attT = 0f
     private var ropeL = 0f
     private var zipTo = 0f
     private var lastAnchor: Anchor? = null
     private var lastAnchorUntil = 0f
     private var holding = false
+    private var primaryId = -1
+    private var touchX = 0f
     private var touchY = 0f
+    private var downX = 0f
     private var ctrlY = 0f
     private var baseL = 0f
     private var ctrl = false
+    private var lastDownT = -10f
 
-    // run state
+    // ---- run ----
     private var t = 0f
     private var acc = 0f
     private var lastNs = 0L
     private var voidY = 120f
-    private var best = 0f          // highest point this run, in world units (positive = up)
+    private var best = 0f
     private var sparkCount = 0
     private var sparkPts = 0
     private var bonusPts = 0
@@ -165,10 +223,43 @@ class GameView(context: Context) : View(context) {
     private var lastRelease = -10f
     private var airborne = false
     private var nextMilestone = 100
+    private var maxAtStart = 0
+    private var spRun = 0
     private var lastRank = 0
     private var newBest = false
+    private var windLeft = false
+    private var shield = false
+    private var dashCd = 0f
+    private var cometT = 0f
+    private var magnetT = 0f
+    private var slowT = 0f
 
-    // camera and effects
+    // ---- per-run stats from skills ----
+    private var range = RANGE
+    private var ropeSpeed = ROPE_SPEED
+    private var dragGain = DRAG_GAIN
+    private var zipK = ZIP_K
+    private var lmax = LMAX
+    private var pump = PUMP
+    private var flingMul = 1.08f
+    private var airAcc = 0f
+    private var fallCap = Float.MAX_VALUE
+    private var pickR = 2.5f
+    private var comboWin = COMBO_WINDOW
+    private var comboCap = 8
+    private var voidMulSkill = 1f
+
+    // ---- ghost ----
+    private var racing = prefs.getBoolean("race", false)
+    private var ghost: Ghost? = null
+    private var ghostOn = false
+    private var menuGhost: Ghost? = null
+    private var rec = FloatArray(4096)
+    private var recN = 0
+    private var recT = 0f
+    private val gs = FloatArray(4)
+
+    // ---- camera & fx ----
     private var camY = -110f
     private var camX = 0f
     private var shake = 0f
@@ -177,7 +268,6 @@ class GameView(context: Context) : View(context) {
     private var trailN = 0
     private var trailHead = 0
 
-    // tutorial: 0 hold, 1 slide, 2 let go, 3 done
     private var tut = if (prefs.getBoolean("tutDone", false)) 3 else 0
     private var tutT = 0f
 
@@ -197,11 +287,9 @@ class GameView(context: Context) : View(context) {
     private val bandPath = Path()
     private val dateFmt = SimpleDateFormat("MMM d", Locale.getDefault())
 
-    private var menuGhost: Ghost? = null
-
     init {
         sound.enabled = prefs.getBoolean("sound", true)
-        racing = prefs.getBoolean("race", false)
+        for (s in SKILLS) ranks[s.id] = prefs.getInt("sk_${s.id}", 0)
         menuGhost = loadGhost(diff)
         startM = maxStart()
         setupDemo()
@@ -209,12 +297,13 @@ class GameView(context: Context) : View(context) {
 
     // ------------------------------------------------------------ persistence
 
-    private fun maxReached(d: Int) = prefs.getInt("maxM_$d", 0)
+    private fun key(base: String) = if (ascent) "a_$base" else base
+    private fun maxReached(d: Int) = prefs.getInt(key("maxM_$d"), 0)
     private fun checkpoints(d: Int): List<Int> = (0..(maxReached(d) / 100)).map { it * 100 }
     private fun maxStart() = checkpoints(diff).last()
 
     private fun loadScores(d: Int): MutableList<Entry> {
-        val raw = prefs.getString("scores_$d", "") ?: ""
+        val raw = prefs.getString(key("scores_$d"), "") ?: ""
         return raw.split(";").filter { it.isNotBlank() }.mapNotNull {
             val p = it.split("|")
             if (p.size < 5) null else try {
@@ -230,7 +319,7 @@ class GameView(context: Context) : View(context) {
         list.add(e)
         list.sortByDescending { it.score }
         val top = list.take(10)
-        prefs.edit().putString("scores_$diff",
+        prefs.edit().putString(key("scores_$diff"),
             top.joinToString(";") { "${it.score}|${it.meters}|${it.sparks}|${it.startM}|${it.day}" }).apply()
         val rank = top.indexOf(e)
         return if (rank >= 0) rank + 1 else 0
@@ -238,7 +327,7 @@ class GameView(context: Context) : View(context) {
 
     private fun bestScore(d: Int) = loadScores(d).firstOrNull()?.score ?: 0
 
-    private fun ghostFile(d: Int) = File(context.filesDir, "ghost_$d.bin")
+    private fun ghostFile(d: Int) = File(context.filesDir, if (ascent) "ghost_a_$d.bin" else "ghost_$d.bin")
 
     private fun loadGhost(d: Int): Ghost? = try {
         DataInputStream(BufferedInputStream(FileInputStream(ghostFile(d)))).use { inp ->
@@ -262,7 +351,7 @@ class GameView(context: Context) : View(context) {
                 for (v in g.data) out.writeFloat(v)
             }
         } catch (e: Exception) {
-            // a missing ghost is not worth interrupting the game over
+            // a missing ghost is not worth interrupting the game
         }
     }
 
@@ -274,28 +363,93 @@ class GameView(context: Context) : View(context) {
         recN += 4
     }
 
+    // ------------------------------------------------------------ skills
+
+    private fun rank(id: String) = ranks[id] ?: 0
+    private fun sk(id: String) = if (ascent) rank(id) else 0
+    private fun skill(id: String) = SKILLS.first { it.id == id }
+    private fun cost(s: Skill, next: Int) = if (devFree) 0 else if (s.keystone) 5 else next
+
+    private fun unlocked(s: Skill) = !s.keystone ||
+        SKILLS.filter { it.branch == s.branch && !it.keystone }.all { rank(it.id) >= 1 }
+
+    private fun setRank(id: String, r: Int) {
+        ranks[id] = r
+        prefs.edit().putInt("sk_$id", r).apply()
+    }
+
+    private fun addSp(n: Int) {
+        sp = max(0, sp + n)
+        prefs.edit().putInt("sp", sp).apply()
+    }
+
+    private fun buy(s: Skill) {
+        val r = rank(s.id)
+        if (r >= s.max || !unlocked(s)) return
+        val c = cost(s, r + 1)
+        if (sp < c) return
+        addSp(-c)
+        setRank(s.id, r + 1)
+        sound.play("milestone", 0.6f, 1.2f)
+    }
+
+    private fun spentOn(s: Skill): Int {
+        var total = 0
+        for (r in 1..rank(s.id)) total += if (s.keystone) 5 else r
+        return total
+    }
+
+    private fun respec() {
+        var refund = 0
+        for (s in SKILLS) {
+            refund += spentOn(s)
+            setRank(s.id, 0)
+        }
+        addSp(refund)
+    }
+
+    private fun applySkills() {
+        range = RANGE + 3f * sk("reach")
+        ropeSpeed = ROPE_SPEED * (1f + 0.3f * sk("reel"))
+        dragGain = DRAG_GAIN * (1f + 0.15f * sk("reel"))
+        zipK = ZIP_K * (1f + 0.2f * sk("yank"))
+        lmax = LMAX + 6f * sk("slack")
+        pump = PUMP * (1f + 0.25f * sk("pump"))
+        flingMul = 1.08f + 0.04f * sk("fling")
+        airAcc = 35f * sk("air")
+        fallCap = if (sk("feather") > 0) 170f - 35f * sk("feather") else Float.MAX_VALUE
+        pickR = 2.5f + 2.5f * sk("magnet")
+        comboWin = COMBO_WINDOW + 0.3f * sk("window")
+        comboCap = 8 + 4 * sk("cap")
+        voidMulSkill = 1f - 0.04f * sk("ward")
+    }
+
     // ------------------------------------------------------------ world
 
     private fun resetWorld(fromM: Int, worldSeed: Long = System.nanoTime()) {
         seed = worldSeed
         rnd = Random(seed)
         recN = 0; recT = 0f
-        anchors.clear(); sparks.clear(); particles.clear()
+        applySkills()
+        anchors.clear(); pickups.clear(); particles.clear(); floaters.clear()
         val y0 = -fromM * UNITS_PER_M
         genX = 50f; genY = y0 - 20f
+        nextShardY = y0 - 500f
+        nextPuY = y0 - 450f
         anchors.add(Anchor(50f, genY, AK.NORMAL, 0f, 0f, 0f))
         x = 50f; y = y0; vx = 0f; vy = 0f
-        att = null; holding = false; lastAnchor = null; ctrl = false
-        t = 0f; voidY = y0 + 130f; best = -y0
-        sparkCount = 0; sparkPts = 0; bonusPts = 0; combo = 0; bestCombo = 0
+        att = null; att2 = null; holding = false; lastAnchor = null; ctrl = false
+        t = 0f; voidY = y0 + 130f + 20f * sk("ward"); best = -y0
+        sparkCount = 0; sparkPts = 0; bonusPts = 0; combo = 0; bestCombo = 0; spRun = 0
         lastRelease = -10f; airborne = false
         nextMilestone = fromM / 100 * 100 + 100
+        windLeft = sk("wind") > 0
+        shield = false; dashCd = 0f; cometT = 0f; magnetT = 0f; slowT = 0f
         camY = y0 - 110f; camX = 0f
         trailN = 0
         generate()
     }
 
-    /** Menu background: the orb idly swinging from the first star. */
     private fun setupDemo() {
         resetWorld(0)
         val a = anchors[0]
@@ -325,14 +479,27 @@ class GameView(context: Context) : View(context) {
                     val u = f(0.3f, 0.7f)
                     val side = if (rnd.nextBoolean()) 1f else -1f
                     val sx = (px + (genX - px) * u + side * f(16f, 28f)).coerceIn(4f, 96f)
-                    sparks.add(Spark(sx, py + (genY - py) * u + f(-6f, 6f)))
+                    pickups.add(Pickup(sx, py + (genY - py) * u + f(-6f, 6f), SPARK))
                 } else {
-                    sparks.add(Spark((genX + f(-8f, 8f)).coerceIn(4f, 96f), genY - f(16f, 26f)))
+                    pickups.add(Pickup((genX + f(-8f, 8f)).coerceIn(4f, 96f), genY - f(16f, 26f), SPARK))
+                }
+            }
+            // Ascent extras use the same seeded generator, so ghost races stay identical
+            if (ascent) {
+                if (genY < nextShardY) {
+                    nextShardY -= f(600f, 900f)
+                    val sx = if (rnd.nextBoolean()) f(3f, 10f) else f(90f, 97f)
+                    pickups.add(Pickup(sx, genY + f(-10f, 10f), SHARD))
+                }
+                if (genY < nextPuY) {
+                    nextPuY -= f(550f, 950f)
+                    val kind = PU_COMET + rnd.nextInt(4)
+                    pickups.add(Pickup((genX + f(-14f, 14f)).coerceIn(6f, 94f), genY - f(6f, 12f), kind))
                 }
             }
         }
-        anchors.removeAll { it.y > voidY + 60f && it !== att }
-        sparks.removeAll { it.y > voidY + 60f }
+        anchors.removeAll { it.y > voidY + 60f && it !== att && it !== att2 }
+        pickups.removeAll { it.y > voidY + 60f }
     }
 
     private fun pickKind(h: Float): AK {
@@ -346,13 +513,13 @@ class GameView(context: Context) : View(context) {
         }
     }
 
-    private fun target(): Anchor? {
+    private fun target(exclude: Anchor? = null): Anchor? {
         var pick: Anchor? = null
         var bs = Float.MAX_VALUE
         for (a in anchors) {
-            if (a.broken || (a === lastAnchor && t < lastAnchorUntil)) continue
+            if (a.broken || a === exclude || (a === lastAnchor && t < lastAnchorUntil)) continue
             val d = hypot(a.x(t) - x, a.y - y)
-            if (d < RANGE && a.y < y + 5f) {
+            if (d < range && a.y < y + 5f) {
                 val s = d + 0.6f * (a.y - y)
                 if (s < bs) { bs = s; pick = a }
             }
@@ -361,25 +528,53 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun meters() = (best / UNITS_PER_M).toInt()
-    private fun mult() = 1f + 0.25f * min(combo, 8)
+    private fun mult() = 1f + 0.25f * min(combo, comboCap)
     private fun score() = meters() + sparkPts + bonusPts
 
+    private fun floater(s: String, c: Int) {
+        floaters.add(Floater(s, x, y - 5f, 1.4f, c))
+    }
+
     // ------------------------------------------------------------ simulation
+
+    private fun constrain(a: Anchor, len: Float) {
+        val ax = a.x(t)
+        val dx = x - ax
+        val dy = y - a.y
+        val d = hypot(dx, dy)
+        if (d > len) {
+            val nx = dx / d
+            val ny = dy / d
+            x = ax + nx * len
+            y = a.y + ny * len
+            val vr = vx * nx + vy * ny
+            if (vr > 0f) { vx -= vr * nx; vy -= vr * ny }
+        }
+    }
 
     private fun step(dt: Float, demo: Boolean) {
         t += dt
         if (!demo) {
             best = max(best, -y)
-            voidY -= min(7f + best / 150f, 30f) * DIFFS[diff].voidMul * dt
-            if (airborne && t - lastRelease > COMBO_WINDOW && combo > 0) combo = 0
+            voidY -= min(7f + best / 150f, 30f) * DIFFS[diff].voidMul * voidMulSkill * dt
+            if (airborne && t - lastRelease > comboWin && combo > 0) combo = 0
+            if (cometT > 0f) cometT -= dt
+            if (magnetT > 0f) magnetT -= dt
+            if (dashCd > 0f) dashCd -= dt
         }
 
-        if (holding && att == null) {
+        if (holding && att == null && cometT <= 0f) {
             val a = target()
             if (a != null) grab(a)
         }
 
-        vy += G * dt
+        if (cometT > 0f) {
+            att = null; att2 = null
+            vy = min(vy, -170f)
+            vx *= 1f - 2f * dt
+        } else {
+            vy += G * dt
+        }
         val a = att
         if (a != null) {
             attT += dt
@@ -388,7 +583,7 @@ class GameView(context: Context) : View(context) {
             val dy = y - a.y
             val d = max(hypot(dx, dy), 1e-4f)
             if (!ctrl && attT < ZIP_TIME && d > zipTo + 1f) {
-                val pull = ZIP_K * (d - zipTo)
+                val pull = zipK * (d - zipTo)
                 vx -= dx / d * pull * dt
                 vy -= dy / d * pull * dt
                 ropeL = min(ropeL, d)
@@ -399,66 +594,65 @@ class GameView(context: Context) : View(context) {
                     ctrlY = touchY
                 }
                 if (a.kind == AK.BOOST) baseL -= REEL * 3f * dt
-                val drag = if (demo) 0f else (touchY - ctrlY) / max(sc, 1e-3f) * DRAG_GAIN
+                val drag = if (demo) 0f else (touchY - ctrlY) / max(sc, 1e-3f) * dragGain
                 var want = baseL + drag
                 if (want < LMIN) { baseL = LMIN - drag; want = LMIN }
-                if (want > LMAX) { baseL = LMAX - drag; want = LMAX }
-                val s = ROPE_SPEED * dt
+                if (want > lmax) { baseL = lmax - drag; want = lmax }
+                val s = ropeSpeed * dt
                 ropeL = if (want > ropeL) min(want, ropeL + s) else max(want, ropeL - s)
             }
             if (y > a.y) {
                 var tx = -dy / d
                 var ty = dx / d
                 if (tx * vx + ty * vy < 0f) { tx = -tx; ty = -ty }
-                vx += tx * PUMP * dt
-                vy += ty * PUMP * dt
+                vx += tx * pump * dt
+                vy += ty * pump * dt
             }
             if (!demo && attT > 3f) combo = 0
             if (!demo && a.kind == AK.FRAGILE && attT > FRAGILE_TIME) {
                 a.broken = true
                 att = null
-                airborne = true
-                lastRelease = t
+                if (att2 == null) { airborne = true; lastRelease = t }
                 burst(ax, a.y, Color.rgb(255, 140, 90), 18, 18f)
                 sound.play("snap")
                 shake = max(shake, 1.2f)
                 haptic(HapticFeedbackConstants.LONG_PRESS)
             }
+        } else if (!demo && holding && airAcc > 0f && att2 == null && cometT <= 0f) {
+            // air control: slide sideways to drift
+            val steer = ((touchX - downX) / (60f * dp)).coerceIn(-1f, 1f)
+            vx += steer * airAcc * dt
         }
+        if (!demo && att2?.broken == true) att2 = null
+
         x += vx * dt
         y += vy * dt
-        val b = att
-        if (b != null) {
-            val ax = b.x(t)
-            val dx = x - ax
-            val dy = y - b.y
-            val d = hypot(dx, dy)
-            if (d > ropeL) {
-                val nx = dx / d
-                val ny = dy / d
-                x = ax + nx * ropeL
-                y = b.y + ny * ropeL
-                val vr = vx * nx + vy * ny
-                if (vr > 0f) { vx -= vr * nx; vy -= vr * ny }
-            }
-        }
-        val sp = hypot(vx, vy)
-        if (sp > VMAX) { vx *= VMAX / sp; vy *= VMAX / sp }
+        att?.let { constrain(it, ropeL) }
+        att2?.let { constrain(it, rope2L) }
+        if (fallCap < Float.MAX_VALUE && vy > fallCap) vy = fallCap
+        val sp0 = hypot(vx, vy)
+        if (sp0 > VMAX) { vx *= VMAX / sp0; vy *= VMAX / sp0 }
         if (demo) {
-            // gentle air drag so the menu swing settles into a calm rhythm
             val k = 1f - 0.8f * dt
             vx *= k; vy *= k
             return
         }
 
-        for (s in sparks) if (!s.taken && hypot(s.x - x, s.y - y) < ORB_R + 2.5f) {
-            s.taken = true
-            sparkCount++
-            sparkPts += (5 * mult()).toInt()
-            burst(s.x, s.y, Color.rgb(255, 230, 140), 10, 14f)
-            sound.play("spark", 0.9f, 1f + 0.05f * min(combo, 8))
-            haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+        // pickups
+        val reach = ORB_R + pickR
+        for (p in pickups) {
+            if (p.taken) continue
+            var dx = x - p.x
+            var dy = y - p.y
+            var d = hypot(dx, dy)
+            if (magnetT > 0f && d < 32f && d > 0.01f) {
+                p.x += dx / d * 120f * dt
+                p.y += dy / d * 120f * dt
+                dx = x - p.x; dy = y - p.y; d = hypot(dx, dy)
+            }
+            if (d < reach) collect(p)
         }
+
         recT += dt
         while (recT >= GHOST_DT) {
             recT -= GHOST_DT
@@ -466,15 +660,70 @@ class GameView(context: Context) : View(context) {
         }
         if (meters() >= nextMilestone) {
             sound.play("milestone", 0.7f)
+            if (ascent && nextMilestone > maxAtStart) {
+                val pts = if (diff == 2) 2 else 1
+                addSp(pts); spRun += pts
+                floater("+$pts skill point${if (pts > 1) "s" else ""}", SHARD_C)
+            }
             nextMilestone += 100
         }
-        if (y > voidY - ORB_R) die()
+        if (y > voidY - ORB_R) {
+            when {
+                shield -> { shield = false; rescue("Bubble popped!") }
+                windLeft -> { windLeft = false; rescue("Second Wind!") }
+                else -> die()
+            }
+        }
+    }
+
+    private fun rescue(msg: String) {
+        att = null; att2 = null
+        vy = -210f
+        voidY = y + 70f
+        burst(x, y, SHARD_C, 30, 26f)
+        shake = 2f
+        sound.play("boost")
+        haptic(HapticFeedbackConstants.LONG_PRESS)
+        floater(msg, SHARD_C)
+    }
+
+    private fun collect(p: Pickup) {
+        p.taken = true
+        when (p.kind) {
+            SPARK -> {
+                sparkCount++
+                sparkPts += (5 * mult()).toInt()
+                burst(p.x, p.y, Color.rgb(255, 230, 140), 10, 14f)
+                sound.play("spark", 0.9f, 1f + 0.05f * min(combo, 8))
+            }
+            SHARD -> {
+                addSp(1); spRun++
+                burst(p.x, p.y, SHARD_C, 24, 22f)
+                sound.play("milestone", 0.9f, 1.3f)
+                floater("+1 skill point", SHARD_C)
+            }
+            else -> activate(p.kind)
+        }
+        haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun activate(kind: Int) {
+        when (kind) {
+            PU_COMET -> cometT = 3f
+            PU_MAGNET -> magnetT = 10f
+            PU_BUBBLE -> shield = true
+            PU_SLOW -> slowT = 5f
+        }
+        val c = PU_COLORS[kind] ?: WARM
+        burst(x, y, c, 20, 20f)
+        sound.play("boost", 0.8f, 1.2f)
+        floater(PU_NAMES[kind] ?: "", c)
     }
 
     private fun grab(a: Anchor) {
         val dist = hypot(a.x(t) - x, a.y - y)
         if (st == St.PLAY) {
-            if (airborne && t - lastRelease < COMBO_WINDOW) {
+            if (airborne && t - lastRelease < comboWin) {
                 combo++
                 bestCombo = max(bestCombo, combo)
                 if (combo >= 2) bonusPts += combo
@@ -493,13 +742,14 @@ class GameView(context: Context) : View(context) {
 
     private fun release() {
         holding = false
+        att2 = null
         val a = att ?: return
         lastAnchor = a
         lastAnchorUntil = t + 0.4f
         att = null
         airborne = true
         lastRelease = t
-        val k = if (a.kind == AK.BOOST) 1.3f else 1.08f
+        val k = if (a.kind == AK.BOOST) flingMul + 0.22f else flingMul
         vx *= k; vy *= k
         if (a.kind == AK.BOOST) {
             burst(x, y, Color.rgb(120, 255, 170), 14, 20f)
@@ -510,6 +760,15 @@ class GameView(context: Context) : View(context) {
         if (tut == 2) finishTutorial()
     }
 
+    private fun dash() {
+        dashCd = DASH_COOLDOWN
+        vy = min(vy, 0f) - 140f
+        vx *= 0.7f
+        burst(x, y, Color.rgb(255, 230, 150), 16, 20f)
+        sound.play("boost", 0.8f, 1.4f)
+        haptic(HapticFeedbackConstants.VIRTUAL_KEY)
+    }
+
     private fun finishTutorial() {
         tut = 3
         prefs.edit().putBoolean("tutDone", true).apply()
@@ -517,7 +776,7 @@ class GameView(context: Context) : View(context) {
 
     private fun die() {
         go(St.OVER)
-        att = null
+        att = null; att2 = null
         holding = false
         burst(x, y, WARM, 40, 30f)
         shake = 2.5f
@@ -525,7 +784,7 @@ class GameView(context: Context) : View(context) {
         sound.play("death")
         haptic(HapticFeedbackConstants.LONG_PRESS)
         val m = meters()
-        if (m > maxReached(diff)) prefs.edit().putInt("maxM_$diff", m).apply()
+        if (m > maxReached(diff)) prefs.edit().putInt(key("maxM_$diff"), m).apply()
         val prevBest = bestScore(diff)
         val s = score()
         newBest = s > prevBest
@@ -556,7 +815,8 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun startRun() {
-        prefs.edit().putInt("diff", diff).apply()
+        prefs.edit().putInt("diff", diff).putBoolean("ascent", ascent).apply()
+        maxAtStart = maxReached(diff)
         ghost = loadGhost(diff)
         val g = ghost
         ghostOn = racing && g != null
@@ -568,6 +828,7 @@ class GameView(context: Context) : View(context) {
         }
         go(St.PLAY)
         vy = -150f
+        if (ascent && devStartPu > 0) activate(PU_COMET + devStartPu - 1)
         burst(x, y, WARM, 16, 20f)
         sound.play("boost", 0.7f)
         haptic(HapticFeedbackConstants.VIRTUAL_KEY)
@@ -581,7 +842,12 @@ class GameView(context: Context) : View(context) {
         go(St.MENU)
     }
 
-    /** Called by the activity when the app goes to the background. */
+    private fun refreshMode() {
+        menuGhost = loadGhost(diff)
+        startM = startM.coerceAtMost(maxStart())
+        scoresTab = diff
+    }
+
     fun onHostPause() {
         if (st == St.PLAY) {
             holding = false
@@ -590,11 +856,10 @@ class GameView(context: Context) : View(context) {
         sound.rumble(0f)
     }
 
-    /** Android back button. Returns false to let the app close. */
     fun onBack(): Boolean = when (st) {
         St.PLAY -> { holding = false; go(St.PAUSE); sound.rumble(0f); true }
         St.PAUSE -> { go(St.PLAY); true }
-        St.SCORES, St.OVER -> { toMenu(); true }
+        St.SCORES, St.OVER, St.SKILLS, St.DEV -> { toMenu(); true }
         St.MENU -> false
     }
 
@@ -602,10 +867,13 @@ class GameView(context: Context) : View(context) {
 
     private fun update(dt: Float) {
         stT += dt
+        titleTapT += dt
         shake = max(0f, shake - dt * 4f)
         when (st) {
             St.PLAY -> {
-                acc += dt
+                val simDt = if (slowT > 0f) dt * 0.5f else dt
+                if (slowT > 0f) slowT -= dt
+                acc += simDt
                 while (acc >= STEP && st == St.PLAY) {
                     acc -= STEP
                     step(STEP, false)
@@ -622,7 +890,7 @@ class GameView(context: Context) : View(context) {
                     if (tutT > 3.5f) { tut = 2; tutT = 0f }
                 }
             }
-            St.MENU, St.SCORES -> {
+            St.MENU, St.SCORES, St.SKILLS, St.DEV -> {
                 acc += dt
                 while (acc >= STEP) {
                     acc -= STEP
@@ -647,6 +915,12 @@ class GameView(context: Context) : View(context) {
             p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt
             if (p.life <= 0f) pit.remove()
         }
+        val fit = floaters.iterator()
+        while (fit.hasNext()) {
+            val f = fit.next()
+            f.y -= 8f * dt; f.life -= dt
+            if (f.life <= 0f) fit.remove()
+        }
     }
 
     // ------------------------------------------------------------ input
@@ -654,13 +928,17 @@ class GameView(context: Context) : View(context) {
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                primaryId = e.getPointerId(0)
                 if (st == St.PLAY) {
                     val hit = buttons.firstOrNull { it.r.contains(e.x, e.y) }
                     if (hit != null) {
                         hit.action()
                     } else {
+                        // Star Dash: double-tap while flying
+                        if (sk("dash") > 0 && att == null && dashCd <= 0f && t - lastDownT < 0.3f) dash()
+                        lastDownT = t
                         holding = true
-                        touchY = e.y
+                        touchX = e.x; touchY = e.y; downX = e.x
                     }
                 } else if (stT > 0.25f) {
                     buttons.firstOrNull { it.r.contains(e.x, e.y) }?.let {
@@ -670,7 +948,33 @@ class GameView(context: Context) : View(context) {
                     }
                 }
             }
-            MotionEvent.ACTION_MOVE -> touchY = e.y
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                // Twin Tether: a second finger fires a second rope
+                if (st == St.PLAY && sk("twin") > 0 && att != null && att2 == null) {
+                    val b = target(att)
+                    if (b != null) {
+                        att2 = b
+                        rope2L = hypot(b.x(t) - x, b.y - y)
+                        sound.play("grab", 0.7f, 1.3f)
+                        haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val id = e.getPointerId(e.actionIndex)
+                if (st == St.PLAY) {
+                    if (id == primaryId) {
+                        release()
+                        primaryId = -1
+                    } else {
+                        att2 = null
+                    }
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val i = e.findPointerIndex(primaryId)
+                if (i >= 0) { touchX = e.getX(i); touchY = e.getY(i) }
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (st == St.PLAY) release()
         }
         return true
@@ -720,6 +1024,8 @@ class GameView(context: Context) : View(context) {
             St.OVER -> if (stT > 0.6f) fade(canvas, 0.6f) { drawOver(it) }
             St.MENU -> fade(canvas, 0f) { drawMenu(it) }
             St.SCORES -> fade(canvas, 0f) { drawScores(it) }
+            St.SKILLS -> fade(canvas, 0f) { drawSkills(it) }
+            St.DEV -> fade(canvas, 0f) { drawDev(it) }
         }
         postInvalidateOnAnimation()
     }
@@ -745,7 +1051,6 @@ class GameView(context: Context) : View(context) {
         c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
         fill.shader = null
 
-        // aurora bands between roughly 350 and 900 m
         val aur = smooth(330f, 470f, m) * (1f - smooth(750f, 950f, m))
         if (aur > 0.01f) {
             for (k in 0..2) {
@@ -762,7 +1067,6 @@ class GameView(context: Context) : View(context) {
                 c.drawPath(bandPath, stroke)
             }
         }
-        // nebula glow in deep space
         val neb = smooth(700f, 1000f, m)
         if (neb > 0.01f) {
             fill.shader = RadialGradient(width * 0.7f, height * 0.3f, width * 0.6f,
@@ -788,7 +1092,6 @@ class GameView(context: Context) : View(context) {
         val bottom = camY + viewH + 10f
         val inRun = st == St.PLAY || st == St.PAUSE || st == St.OVER
 
-        // 100 m markers and the best-height line
         if (inRun) {
             text.textAlign = Paint.Align.LEFT
             text.typeface = Typeface.DEFAULT
@@ -820,10 +1123,10 @@ class GameView(context: Context) : View(context) {
             }
         }
 
-        if (st == St.PLAY && att == null) {
+        if (st == St.PLAY && att == null && cometT <= 0f) {
             stroke.strokeWidth = 0.3f
             stroke.color = Color.argb(if (holding) 70 else 28, 255, 220, 160)
-            c.drawCircle(x, y, RANGE, stroke)
+            c.drawCircle(x, y, range, stroke)
         }
         val tgt = if (st == St.PLAY && att == null) target() else null
 
@@ -854,13 +1157,54 @@ class GameView(context: Context) : View(context) {
             }
         }
 
-        if (inRun) for (s in sparks) {
-            if (s.taken || s.y < top || s.y > bottom) continue
-            val p = 0.8f + 0.2f * sin(t * 5f + s.x)
-            fill.color = Color.argb(70, 255, 220, 120)
-            c.drawCircle(s.x, s.y, 2.4f * p, fill)
-            fill.color = Color.rgb(255, 230, 150)
-            c.drawCircle(s.x, s.y, 1.1f * p, fill)
+        if (inRun) for (p in pickups) {
+            if (p.taken || p.y < top || p.y > bottom) continue
+            when (p.kind) {
+                SPARK -> {
+                    val q = 0.8f + 0.2f * sin(t * 5f + p.x)
+                    fill.color = Color.argb(70, 255, 220, 120)
+                    c.drawCircle(p.x, p.y, 2.4f * q, fill)
+                    fill.color = Color.rgb(255, 230, 150)
+                    c.drawCircle(p.x, p.y, 1.1f * q, fill)
+                }
+                SHARD -> {
+                    // a slowly spinning crystal
+                    val q = 1f + 0.15f * sin(t * 4f)
+                    fill.color = Color.argb(70, 120, 230, 255)
+                    c.drawCircle(p.x, p.y, 4.5f * q, fill)
+                    c.save()
+                    c.rotate(t * 60f, p.x, p.y)
+                    starPath.reset()
+                    starPath.moveTo(p.x, p.y - 2.6f * q)
+                    starPath.lineTo(p.x + 1.5f * q, p.y)
+                    starPath.lineTo(p.x, p.y + 2.6f * q)
+                    starPath.lineTo(p.x - 1.5f * q, p.y)
+                    starPath.close()
+                    fill.color = SHARD_C
+                    c.drawPath(starPath, fill)
+                    c.restore()
+                }
+                else -> {
+                    val col = PU_COLORS[p.kind] ?: WARM
+                    val q = 1f + 0.12f * sin(t * 6f)
+                    fill.color = Color.argb(70, Color.red(col), Color.green(col), Color.blue(col))
+                    c.drawCircle(p.x, p.y, 3.8f * q, fill)
+                    stroke.strokeWidth = 0.5f
+                    stroke.color = col
+                    c.drawCircle(p.x, p.y, 2.4f * q, stroke)
+                    text.textAlign = Paint.Align.CENTER
+                    text.typeface = Typeface.DEFAULT_BOLD
+                    text.textSize = 2.6f
+                    text.color = col
+                    val letter = when (p.kind) {
+                        PU_COMET -> "C"
+                        PU_MAGNET -> "M"
+                        PU_BUBBLE -> "B"
+                        else -> "S"
+                    }
+                    c.drawText(letter, p.x, p.y + 0.9f, text)
+                }
+            }
         }
 
         att?.let {
@@ -872,6 +1216,14 @@ class GameView(context: Context) : View(context) {
             stroke.color = Color.rgb(255, 236, 200)
             c.drawLine(it.x(t), it.y, x, y, stroke)
         }
+        att2?.let {
+            stroke.strokeWidth = 0.8f
+            stroke.color = Color.argb(90, 120, 230, 255)
+            c.drawLine(it.x(t), it.y, x, y, stroke)
+            stroke.strokeWidth = 0.3f
+            stroke.color = Color.rgb(200, 245, 255)
+            c.drawLine(it.x(t), it.y, x, y, stroke)
+        }
 
         if (trailN > 1) {
             val start = (trailHead - trailN + TRAIL) % TRAIL
@@ -880,7 +1232,11 @@ class GameView(context: Context) : View(context) {
                 val p = (start + i - 1) % TRAIL
                 val q = (start + i) % TRAIL
                 stroke.strokeWidth = 0.3f + 1.6f * i / trailN
-                stroke.color = if (hot) Color.argb(i * 140 / trailN, 255, 120, 200) else Color.argb(i * 120 / trailN, 255, 179, 71)
+                stroke.color = when {
+                    cometT > 0f -> Color.argb(i * 160 / trailN, 255, 120, 80)
+                    hot -> Color.argb(i * 140 / trailN, 255, 120, 200)
+                    else -> Color.argb(i * 120 / trailN, 255, 179, 71)
+                }
                 c.drawLine(trail[p * 2], trail[p * 2 + 1], trail[q * 2], trail[q * 2 + 1], stroke)
             }
         }
@@ -897,6 +1253,16 @@ class GameView(context: Context) : View(context) {
             c.drawCircle(0f, 0f, ORB_R, fill)
             fill.color = Color.rgb(255, 241, 201)
             c.drawCircle(-0.7f, -0.7f, ORB_R * 0.45f, fill)
+            if (shield) {
+                stroke.strokeWidth = 0.4f
+                stroke.color = Color.argb(180, 140, 220, 255)
+                c.drawCircle(0f, 0f, ORB_R * 2.1f + 0.3f * sin(t * 6f), stroke)
+            }
+            if (magnetT > 0f) {
+                stroke.strokeWidth = 0.25f
+                stroke.color = Color.argb(60, 255, 220, 90)
+                c.drawCircle(0f, 0f, 32f * ((t * 0.8f) % 1f), stroke)
+            }
             c.restore()
         }
 
@@ -904,6 +1270,15 @@ class GameView(context: Context) : View(context) {
             fill.color = p.color
             fill.alpha = (min(1f, p.life * 2f) * 255).toInt()
             c.drawCircle(p.x, p.y, 0.6f, fill)
+        }
+
+        text.textAlign = Paint.Align.CENTER
+        text.typeface = Typeface.DEFAULT_BOLD
+        text.textSize = 3.4f
+        for (f in floaters) {
+            text.color = f.color
+            text.alpha = (min(1f, f.life) * 255).toInt()
+            c.drawText(f.s, f.x.coerceIn(camX + 15f, camX + W - 15f), f.y, text)
         }
 
         if (inRun && voidY < bottom + 20f) {
@@ -929,9 +1304,6 @@ class GameView(context: Context) : View(context) {
         }
     }
 
-    private val gs = FloatArray(4)
-
-    /** Ghost state at time tt into gs; false once the ghost's run has ended. */
     private fun ghostAt(tt: Float): Boolean {
         val g = ghost ?: return false
         if (g.n < 2) return false
@@ -1036,99 +1408,238 @@ class GameView(context: Context) : View(context) {
         c.drawRoundRect(l, t0, r, b, 24 * dp, 24 * dp, fill)
     }
 
+    private fun dim(c: Canvas, a: Int) {
+        fill.color = Color.argb(a, 6, 4, 16)
+        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+    }
+
     // ------------------------------------------------------------ screens
 
     private fun drawMenu(c: Canvas) {
-        fill.color = Color.argb(90, 6, 4, 16)
-        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+        dim(c, 90)
         val cx = width / 2f
         val pad = 28 * dp
         val bw = width - pad * 2
-        var yy = max(height * 0.1f, 70 * dp)
-        label(c, "Tether", cx, yy, 58f, WARM, bold = true)
-        yy += 30 * dp
-        label(c, "a one-thumb climb", cx, yy, 15f, MUTED)
+        var yy = max(height * 0.08f, 64 * dp)
+        label(c, "Tether", cx, yy, 54f, WARM, bold = true)
+        // tapping the title 5 times quickly opens the developer menu
+        buttons.add(Btn(RectF(cx - 95 * dp, yy - 50 * dp, cx + 95 * dp, yy + 8 * dp)) {
+            if (titleTapT > 2f) titleTaps = 0
+            titleTaps++
+            titleTapT = 0f
+            if (titleTaps >= 5) { titleTaps = 0; go(St.DEV) }
+        })
+        // sound toggle, top right
+        button(c, RectF(width - 16 * dp - 52 * dp, 20 * dp, width - 16 * dp, 60 * dp),
+            if (sound.enabled) "♪" else "✕", false, size = 18f) {
+            sound.enabled = !sound.enabled
+            prefs.edit().putBoolean("sound", sound.enabled).apply()
+        }
+        yy += 26 * dp
+        label(c, "a one-thumb climb", cx, yy, 14f, MUTED)
+
+        // mode
+        yy += 18 * dp
+        val half = (bw - 10 * dp) / 2f
+        button(c, RectF(pad, yy, pad + half, yy + 46 * dp), "Classic", false, selected = !ascent, size = 16f) {
+            ascent = false; prefs.edit().putBoolean("ascent", false).apply(); refreshMode()
+        }
+        button(c, RectF(width - pad - half, yy, width - pad, yy + 46 * dp), "Ascent", false, selected = ascent, size = 16f) {
+            ascent = true; prefs.edit().putBoolean("ascent", true).apply(); refreshMode()
+        }
+        yy += 46 * dp + 18 * dp
+        label(c, if (ascent) "Skills, skill points and power-ups" else "Pure skill: the original rules", cx, yy, 13f, MUTED)
 
         // difficulty
-        yy += 44 * dp
-        label(c, "Difficulty", cx, yy, 14f, MUTED)
-        yy += 12 * dp
+        yy += 14 * dp
         val segW = (bw - 16 * dp) / 3f
         for (i in 0..2) {
             val l = pad + i * (segW + 8 * dp)
-            button(c, RectF(l, yy, l + segW, yy + 48 * dp), DIFFS[i].name, false, selected = i == diff, size = 16f) {
+            button(c, RectF(l, yy, l + segW, yy + 44 * dp), DIFFS[i].name, false, selected = i == diff, size = 15f) {
                 diff = i
                 prefs.edit().putInt("diff", diff).apply()
-                startM = startM.coerceAtMost(maxStart())
-                scoresTab = diff
-                menuGhost = loadGhost(diff)
+                refreshMode()
             }
         }
 
-        // start height (fixed to the ghost's start when racing)
+        // start height
         val g = menuGhost
         val race = racing && g != null
-        yy += 48 * dp + 40 * dp
-        label(c, "Start height", cx, yy, 14f, MUTED)
-        yy += 12 * dp
+        yy += 44 * dp + 32 * dp
+        label(c, "Start height", cx, yy, 13f, MUTED)
+        yy += 10 * dp
         val cps = checkpoints(diff)
         val idx = cps.indexOf(startM).coerceAtLeast(0)
         val arrowW = 56 * dp
-        button(c, RectF(pad, yy, pad + arrowW, yy + 48 * dp), "‹", false, enabled = !race && idx > 0, size = 24f) {
+        button(c, RectF(pad, yy, pad + arrowW, yy + 44 * dp), "‹", false, enabled = !race && idx > 0, size = 24f) {
             startM = cps[idx - 1]
         }
-        button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 48 * dp), "›", false,
+        button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 44 * dp), "›", false,
             enabled = !race && idx < cps.size - 1, size = 24f) {
             startM = cps[idx + 1]
         }
-        label(c, "${if (race && g != null) g.startM else startM} m", cx, yy + 32 * dp, 22f, INK, bold = true)
-        yy += 48 * dp + 24 * dp
+        label(c, "${if (race && g != null) g.startM else startM} m", cx, yy + 30 * dp, 21f, INK, bold = true)
+        yy += 44 * dp + 20 * dp
         val hint = when {
             race -> "Racing the ghost starts where it started"
             cps.size == 1 -> "Reach 100 m to unlock checkpoints"
             else -> "Checkpoints unlock every 100 m you reach"
         }
-        label(c, hint, cx, yy, 13f, MUTED)
+        label(c, hint, cx, yy, 12f, MUTED)
 
         // ghost toggle
-        yy += 18 * dp
+        yy += 12 * dp
         if (g == null) {
-            button(c, RectF(pad, yy, width - pad, yy + 48 * dp), "Ghost: set a best score to record one", false,
-                enabled = false, size = 14f) {}
+            button(c, RectF(pad, yy, width - pad, yy + 44 * dp), "Ghost: set a best score to record one", false,
+                enabled = false, size = 13f) {}
         } else {
             val txt = if (racing) "Racing ghost of best (${g.score} pts, ${g.meters} m)" else "Race ghost of best: off"
-            button(c, RectF(pad, yy, width - pad, yy + 48 * dp), txt, false, selected = racing, size = 14f) {
+            button(c, RectF(pad, yy, width - pad, yy + 44 * dp), txt, false, selected = racing, size = 13f) {
                 racing = !racing
                 prefs.edit().putBoolean("race", racing).apply()
             }
         }
 
         // actions
-        yy += 48 * dp + 22 * dp
-        button(c, RectF(pad, yy, width - pad, yy + 60 * dp), "Climb", true, size = 21f) { startRun() }
-        yy += 72 * dp
-        val half = (bw - 10 * dp) / 2f
-        button(c, RectF(pad, yy, pad + half, yy + 50 * dp), "High scores", false) {
+        yy += 44 * dp + 16 * dp
+        button(c, RectF(pad, yy, width - pad, yy + 58 * dp), "Climb", true, size = 21f) { startRun() }
+        yy += 68 * dp
+        button(c, RectF(pad, yy, pad + half, yy + 48 * dp), "High scores", false, size = 15f) {
             scoresTab = diff
             go(St.SCORES)
         }
-        button(c, RectF(width - pad - half, yy, width - pad, yy + 50 * dp),
-            if (sound.enabled) "Sound: on" else "Sound: off", false) {
-            sound.enabled = !sound.enabled
-            prefs.edit().putBoolean("sound", sound.enabled).apply()
+        button(c, RectF(width - pad - half, yy, width - pad, yy + 48 * dp),
+            if (sp > 0) "Skills · $sp SP" else "Skills", false, selected = sp > 0 && ascent, size = 15f) {
+            go(St.SKILLS)
         }
-        label(c, "best ${bestScore(diff)} on ${DIFFS[diff].name} · v$version", cx, height - 24 * dp, 13f, MUTED)
+        label(c, "best ${bestScore(diff)} · ${if (ascent) "Ascent" else "Classic"} ${DIFFS[diff].name} · v$version",
+            cx, height - 20 * dp, 12f, MUTED)
+    }
+
+    private fun drawSkills(c: Canvas) {
+        dim(c, 150)
+        val pad = 16 * dp
+        val cx = width / 2f
+        var yy = 50 * dp
+        label(c, "Skill tree", pad + 4 * dp, yy, 28f, WARM, bold = true, align = Paint.Align.LEFT)
+        label(c, "$sp SP${if (devFree) " · free" else ""}", width - pad - 4 * dp, yy, 20f, SHARD_C, bold = true, align = Paint.Align.RIGHT)
+        yy += 22 * dp
+        label(c, "Skills only apply in Ascent mode", pad + 4 * dp, yy, 12f, MUTED, align = Paint.Align.LEFT)
+        yy += 14 * dp
+        val segW = (width - pad * 2 - 16 * dp) / 3f
+        for (i in 0..2) {
+            val l = pad + i * (segW + 8 * dp)
+            button(c, RectF(l, yy, l + segW, yy + 42 * dp), BRANCHES[i], false, selected = i == skillTab, size = 15f) {
+                skillTab = i
+            }
+        }
+        yy += 42 * dp + 14 * dp
+
+        val list = SKILLS.filter { it.branch == skillTab }
+        val footer = 64 * dp
+        val cardH = min(92 * dp, (height - yy - footer - 12 * dp) / list.size - 8 * dp)
+        for ((i, s) in list.withIndex()) {
+            val top = yy + i * (cardH + 8 * dp)
+            val r = rank(s.id)
+            val open = unlocked(s)
+            // connecting line down the tree
+            if (i > 0) {
+                stroke.strokeWidth = 3 * dp
+                stroke.color = if (rank(list[i - 1].id) > 0) Color.argb(160, 255, 179, 71) else Color.argb(60, 255, 255, 255)
+                c.drawLine(pad + 28 * dp, top - 8 * dp, pad + 28 * dp, top, stroke)
+            }
+            fill.color = if (s.keystone) Color.argb(235, 40, 26, 64) else PANEL
+            c.drawRoundRect(pad, top, width - pad, top + cardH, 16 * dp, 16 * dp, fill)
+            if (s.keystone) {
+                stroke.strokeWidth = 1.5f * dp
+                stroke.color = Color.argb(if (r > 0) 255 else 120, 255, 179, 71)
+                c.drawRoundRect(pad, top, width - pad, top + cardH, 16 * dp, 16 * dp, stroke)
+            }
+            val nameCol = if (!open) MUTED else if (r > 0) WARM else INK
+            label(c, (if (s.keystone) "★ " else "") + s.name, pad + 16 * dp, top + 26 * dp, 16f, nameCol, bold = true, align = Paint.Align.LEFT)
+            label(c, if (open) s.desc else "Needs 1 rank in every other ${BRANCHES[s.branch]} skill",
+                pad + 16 * dp, top + 46 * dp, 12f, MUTED, align = Paint.Align.LEFT)
+            // rank pips
+            for (k in 0 until s.max) {
+                fill.color = if (k < r) WARM else Color.argb(60, 255, 255, 255)
+                c.drawCircle(pad + 22 * dp + k * 16 * dp, top + cardH - 16 * dp, 5 * dp, fill)
+            }
+            val bx = width - pad - 92 * dp
+            val br = RectF(bx, top + cardH / 2f - 20 * dp, width - pad - 12 * dp, top + cardH / 2f + 20 * dp)
+            if (r >= s.max) {
+                label(c, "Maxed", br.centerX(), br.centerY() + 5 * dp, 14f, WARM, bold = true)
+            } else {
+                val cst = cost(s, r + 1)
+                val can = open && sp >= cst
+                button(c, br, if (cst == 0) "Free" else "$cst SP", can, enabled = can, size = 14f) { buy(s) }
+            }
+        }
+
+        val by = height - footer
+        val half = (width - pad * 2 - 10 * dp) / 2f
+        button(c, RectF(pad, by, pad + half, by + 48 * dp), "Back", false) { toMenu() }
+        button(c, RectF(width - pad - half, by, width - pad, by + 48 * dp), "Reset (refund)", false, size = 15f) { respec() }
+    }
+
+    private fun drawDev(c: Canvas) {
+        dim(c, 170)
+        val pad = 20 * dp
+        var yy = 52 * dp
+        label(c, "Developer menu", pad, yy, 26f, Color.rgb(255, 120, 120), bold = true, align = Paint.Align.LEFT)
+        yy += 22 * dp
+        label(c, "Testing tools · $sp SP", pad, yy, 13f, MUTED, align = Paint.Align.LEFT)
+        yy += 16 * dp
+        val bh = 46 * dp
+        val gap = 8 * dp
+        val half = (width - pad * 2 - 10 * dp) / 2f
+        fun row(l: String, la: () -> Unit, r: String, ra: () -> Unit) {
+            button(c, RectF(pad, yy, pad + half, yy + bh), l, false, size = 14f, action = la)
+            button(c, RectF(width - pad - half, yy, width - pad, yy + bh), r, false, size = 14f, action = ra)
+            yy += bh + gap
+        }
+        fun wide(s: String, sel: Boolean = false, a: () -> Unit) {
+            button(c, RectF(pad, yy, width - pad, yy + bh), s, false, selected = sel, size = 14f, action = a)
+            yy += bh + gap
+        }
+        row("+1 skill point", { addSp(1) }, "+10 skill points", { addSp(10) })
+        row("Remove all SP", { addSp(-sp) }, "Max all skills", { for (s in SKILLS) setRank(s.id, s.max) })
+        wide("Reset all skills (no refund)") { for (s in SKILLS) setRank(s.id, 0) }
+        wide(if (devFree) "Free upgrades: ON" else "Free upgrades: off", devFree) {
+            devFree = !devFree
+            prefs.edit().putBoolean("dev_free", devFree).apply()
+        }
+        val puName = if (devStartPu == 0) "none" else PU_NAMES[PU_COMET + devStartPu - 1]
+        wide("Start Ascent runs with: $puName", devStartPu > 0) {
+            devStartPu = (devStartPu + 1) % 5
+            prefs.edit().putInt("dev_pu", devStartPu).apply()
+        }
+        val modeName = if (ascent) "Ascent" else "Classic"
+        wide("Unlock checkpoints to 1000 m ($modeName ${DIFFS[diff].name})") {
+            prefs.edit().putInt(key("maxM_$diff"), max(1000, maxReached(diff))).apply()
+        }
+        wide("Clear scores & ghost ($modeName ${DIFFS[diff].name})") {
+            prefs.edit().remove(key("scores_$diff")).remove(key("maxM_$diff")).apply()
+            ghostFile(diff).delete()
+            refreshMode()
+            startM = 0
+        }
+        wide("Replay tutorial") {
+            tut = 0
+            prefs.edit().putBoolean("tutDone", false).apply()
+        }
+        button(c, RectF(pad, height - 72 * dp, width - pad, height - 24 * dp), "Back", true) { toMenu() }
     }
 
     private fun drawScores(c: Canvas) {
-        fill.color = Color.argb(120, 6, 4, 16)
-        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+        dim(c, 120)
         val pad = 20 * dp
         panel(c, pad, height * 0.08f, width - pad, height - 24 * dp)
         val cx = width / 2f
-        var yy = height * 0.08f + 52 * dp
-        label(c, "High scores", cx, yy, 30f, WARM, bold = true)
-        yy += 22 * dp
+        var yy = height * 0.08f + 48 * dp
+        label(c, "High scores", cx, yy, 28f, WARM, bold = true)
+        yy += 20 * dp
+        label(c, if (ascent) "Ascent mode" else "Classic mode", cx, yy, 13f, MUTED)
+        yy += 12 * dp
         val inner = width - pad * 4
         val segW = (inner - 16 * dp) / 3f
         for (i in 0..2) {
@@ -1149,7 +1660,7 @@ class GameView(context: Context) : View(context) {
             label(c, "height · sparks", cx + 20 * dp, yy, 12f, MUTED)
             label(c, "date", rx, yy, 12f, MUTED, align = Paint.Align.RIGHT)
             yy += 30 * dp
-            val rowH = min(42 * dp, (height * 0.62f) / 10f)
+            val rowH = min(42 * dp, (height * 0.58f) / 10f)
             for ((i, e) in list.withIndex()) {
                 val col = if (i == 0) WARM else INK
                 label(c, "${i + 1}", lx, yy, 16f, col, bold = i == 0, align = Paint.Align.LEFT)
@@ -1167,7 +1678,8 @@ class GameView(context: Context) : View(context) {
     private fun drawHud(c: Canvas) {
         val pad = 18 * dp
         label(c, "${meters()} m", pad, 44 * dp, 26f, INK, bold = true, align = Paint.Align.LEFT)
-        label(c, "${DIFFS[diff].name} · best ${maxReached(diff)} m", pad, 64 * dp, 13f, MUTED, align = Paint.Align.LEFT)
+        val modeTag = if (ascent) "Ascent " else ""
+        label(c, "$modeTag${DIFFS[diff].name} · best ${maxReached(diff)} m", pad, 64 * dp, 13f, MUTED, align = Paint.Align.LEFT)
         val pr = RectF(width - pad - 44 * dp, 22 * dp, width - pad, 66 * dp)
         fill.color = Color.argb(50, 255, 255, 255)
         c.drawRoundRect(pr, 12 * dp, 12 * dp, fill)
@@ -1176,7 +1688,11 @@ class GameView(context: Context) : View(context) {
         c.drawRect(pr.centerX() + 3 * dp, pr.centerY() - 8 * dp, pr.centerX() + 7 * dp, pr.centerY() + 8 * dp, fill)
         if (st == St.PLAY) buttons.add(Btn(pr) { holding = false; go(St.PAUSE); sound.rumble(0f) })
         label(c, "✦ $sparkCount", width - pad - 56 * dp, 50 * dp, 20f, Color.rgb(255, 230, 150), bold = true, align = Paint.Align.RIGHT)
+        if (ascent && spRun > 0) {
+            label(c, "+$spRun SP", width - pad - 56 * dp, 70 * dp, 13f, SHARD_C, bold = true, align = Paint.Align.RIGHT)
+        }
 
+        var row = 104 * dp
         if (ghostOn && (st == St.PLAY || st == St.PAUSE)) {
             val alive = ghostAt(t)
             val gm = (-gs[1] / UNITS_PER_M).toInt()
@@ -1194,7 +1710,6 @@ class GameView(context: Context) : View(context) {
                 col = Color.rgb(255, 150, 190)
             }
             label(c, msg, width / 2f, 80 * dp, 15f, col, bold = true)
-            // pointer at the screen edge when the ghost is out of view
             if (alive) {
                 val syG = (gs[1] - camY) * sc
                 val sxG = ((gs[0] - camX) * sc).coerceIn(20 * dp, width - 20 * dp)
@@ -1204,9 +1719,8 @@ class GameView(context: Context) : View(context) {
                     else -> -1f
                 }
                 if (edge > 0f) {
-                    val up = syG < 0f
                     val pth = Path()
-                    val h = if (up) -10 * dp else 10 * dp
+                    val h = if (syG < 0f) -10 * dp else 10 * dp
                     pth.moveTo(sxG, edge + h)
                     pth.lineTo(sxG - 9 * dp, edge)
                     pth.lineTo(sxG + 9 * dp, edge)
@@ -1218,8 +1732,21 @@ class GameView(context: Context) : View(context) {
         }
         if (combo >= 2 && st == St.PLAY) {
             val pulse = 1f + 0.08f * sin(t * 10f)
-            label(c, "combo ×${"%.2f".format(mult())}", width / 2f, 104 * dp, 18f * pulse, Color.rgb(255, 140, 210), bold = true)
+            label(c, "combo ×${"%.2f".format(mult())}", width / 2f, row, 18f * pulse, Color.rgb(255, 140, 210), bold = true)
+            row += 24 * dp
         }
+        // active power-ups and cooldowns
+        val active = ArrayList<Pair<String, Int>>()
+        if (cometT > 0f) active.add("Comet ${"%.1f".format(cometT)}s" to (PU_COLORS[PU_COMET] ?: WARM))
+        if (magnetT > 0f) active.add("Magnet ${"%.1f".format(magnetT)}s" to (PU_COLORS[PU_MAGNET] ?: WARM))
+        if (slowT > 0f) active.add("Slow-mo ${"%.1f".format(slowT)}s" to (PU_COLORS[PU_SLOW] ?: WARM))
+        if (shield) active.add("Bubble" to (PU_COLORS[PU_BUBBLE] ?: WARM))
+        if (windLeft) active.add("Second Wind ready" to SHARD_C)
+        if (sk("dash") > 0) active.add((if (dashCd > 0f) "Dash ${"%.1f".format(dashCd)}s" else "Dash ready") to Color.rgb(255, 230, 150))
+        if (active.isNotEmpty() && (st == St.PLAY || st == St.PAUSE)) {
+            label(c, active.joinToString("   ") { it.first }, width / 2f, row, 13f, active[0].second, bold = true)
+        }
+
         val gap = voidY - y
         if (st == St.PLAY && gap < 60f) {
             label(c, "the void is rising", width / 2f, height - 28 * dp, 15f,
@@ -1238,7 +1765,7 @@ class GameView(context: Context) : View(context) {
         fill.color = Color.argb(170, 10, 8, 24)
         c.drawRoundRect(24 * dp, cy - 34 * dp, width - 24 * dp, cy + 70 * dp, 18 * dp, 18 * dp, fill)
         label(c, msg, width / 2f, cy, 15f, INK, bold = true)
-        val fx = width / 2f
+        val fx0 = width / 2f
         val fy = cy + 36 * dp + (if (tut == 1) sin(t * 3f) * 12f * dp else 0f)
         val press = when (tut) {
             0 -> 0.5f + 0.5f * sin(t * 4f)
@@ -1246,15 +1773,14 @@ class GameView(context: Context) : View(context) {
             else -> 1f
         }
         fill.color = Color.argb((90 + 120 * press).toInt(), 255, 220, 170)
-        c.drawCircle(fx, fy, (10f + 4f * press) * dp, fill)
+        c.drawCircle(fx0, fy, (10f + 4f * press) * dp, fill)
         stroke.strokeWidth = 2 * dp
         stroke.color = Color.argb((160 * press).toInt(), 255, 220, 170)
-        c.drawCircle(fx, fy, (18f + 6f * (1f - press)) * dp, stroke)
+        c.drawCircle(fx0, fy, (18f + 6f * (1f - press)) * dp, stroke)
     }
 
     private fun drawPause(c: Canvas) {
-        fill.color = Color.argb(140, 6, 4, 16)
-        c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+        dim(c, 140)
         val pad = 32 * dp
         val top = height * 0.3f
         panel(c, pad, top, width - pad, top + 250 * dp)
@@ -1266,11 +1792,13 @@ class GameView(context: Context) : View(context) {
 
     private fun drawOver(c: Canvas) {
         val pad = 28 * dp
-        val top = height * 0.22f
-        panel(c, pad, top, width - pad, top + 380 * dp)
+        val top = height * 0.2f
+        val extra = if (ascent) 26 * dp else 0f
+        panel(c, pad, top, width - pad, top + 380 * dp + extra)
         val cx = width / 2f
         label(c, "Swallowed", cx, top + 56 * dp, 34f, VOID, bold = true)
-        label(c, "${DIFFS[diff].name}${if (startM > 0) " · from $startM m" else ""}", cx, top + 82 * dp, 14f, MUTED)
+        val modeTag = if (ascent) "Ascent · " else ""
+        label(c, "$modeTag${DIFFS[diff].name}${if (startM > 0) " · from $startM m" else ""}", cx, top + 82 * dp, 14f, MUTED)
         label(c, "${score()}", cx, top + 146 * dp, 54f, WARM, bold = true)
         val note = when {
             newBest && ghostOn -> "You beat your ghost! New best"
@@ -1280,7 +1808,11 @@ class GameView(context: Context) : View(context) {
         }
         label(c, note, cx, top + 174 * dp, 15f, if (newBest || lastRank > 0) WARM else MUTED, bold = newBest)
         label(c, "${meters()} m · ✦ $sparkCount · best combo $bestCombo", cx, top + 210 * dp, 14f, INK)
-        button(c, RectF(pad + 20 * dp, top + 240 * dp, width - pad - 20 * dp, top + 296 * dp), "Climb again", true) { startRun() }
-        button(c, RectF(pad + 20 * dp, top + 306 * dp, width - pad - 20 * dp, top + 356 * dp), "Menu", false) { toMenu() }
+        if (ascent) {
+            label(c, if (spRun > 0) "+$spRun skill point${if (spRun > 1) "s" else ""} · $sp to spend" else "$sp skill points to spend",
+                cx, top + 236 * dp, 14f, SHARD_C, bold = spRun > 0)
+        }
+        button(c, RectF(pad + 20 * dp, top + 240 * dp + extra, width - pad - 20 * dp, top + 296 * dp + extra), "Climb again", true) { startRun() }
+        button(c, RectF(pad + 20 * dp, top + 306 * dp + extra, width - pad - 20 * dp, top + 356 * dp + extra), "Menu", false) { toMenu() }
     }
 }
