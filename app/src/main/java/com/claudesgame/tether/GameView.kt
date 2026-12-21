@@ -49,7 +49,9 @@ class GameView(context: Context) : View(context) {
         const val REEL = 10f        // rope shortens this fast while held
         const val LMIN = 10f
         const val PUMP = 40f        // swing assist, like pumping your legs on a swing
-        const val VMAX = 220f
+        const val VMAX = 260f
+        const val ZIP_K = 18f       // grapple pull: the farther you grab from, the harder it yanks
+        const val ZIP_TIME = 0.7f
         const val STEP = 1f / 240f
         const val ORB_R = 2.6f
         const val FRAGILE_TIME = 1.1f
@@ -84,6 +86,8 @@ class GameView(context: Context) : View(context) {
     private var att: Anchor? = null
     private var attT = 0f
     private var ropeL = 0f
+    private var zipTo = 0f       // rope length the grapple yanks toward right after grabbing
+    private var camX = 0f
     private var lastAnchor: Anchor? = null
     private var lastAnchorUntil = 0f
     private var holding = false
@@ -136,7 +140,7 @@ class GameView(context: Context) : View(context) {
         anchors.add(Anchor(50f, -20f, AK.NORMAL, 0f, 0f, 0f))
         x = 50f; y = 0f; vx = 0f; vy = 0f
         att = null; holding = false; lastAnchor = null; boosted = false
-        t = 0f; voidY = 130f; best = 0f; sparkCount = 0; camY = -110f
+        t = 0f; voidY = 130f; best = 0f; sparkCount = 0; camY = -110f; camX = 0f
         trailN = 0
         generate()
     }
@@ -158,9 +162,17 @@ class GameView(context: Context) : View(context) {
                 anchors.add(Anchor(f(10f, 90f), genY + f(-8f, 8f), pickKind(h), f(8f, 16f), f(0.8f, 1.6f), f(0f, 6.28f)))
             }
             // sparks along the way between stars
-            if (rnd.nextFloat() < 0.7f) {
-                val u = f(0.3f, 0.7f)
-                sparks.add(Spark(px + (genX - px) * u + f(-10f, 10f), py + (genY - py) * u + f(-6f, 6f)))
+            if (rnd.nextFloat() < 0.6f) {
+                if (rnd.nextBoolean()) {
+                    // well off to the side of the route
+                    val u = f(0.3f, 0.7f)
+                    val side = if (rnd.nextBoolean()) 1f else -1f
+                    val sx = (px + (genX - px) * u + side * f(16f, 28f)).coerceIn(4f, 96f)
+                    sparks.add(Spark(sx, py + (genY - py) * u + f(-6f, 6f)))
+                } else {
+                    // high above a star: needs a real fling to reach
+                    sparks.add(Spark((genX + f(-8f, 8f)).coerceIn(4f, 96f), genY - f(16f, 26f)))
+                }
             }
         }
         // forget what the void has swallowed
@@ -199,13 +211,14 @@ class GameView(context: Context) : View(context) {
     private fun step(dt: Float) {
         t += dt
         best = max(best, -y)
-        voidY -= min(6f + best / 200f, 22f) * dt
+        voidY -= min(7f + best / 150f, 30f) * dt
 
         if (holding && att == null) {
             val a = target()
             if (a != null) {
                 att = a; attT = 0f; boosted = false
                 ropeL = hypot(a.x(t) - x, a.y - y)
+                zipTo = max(LMIN, ropeL * 0.45f)
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP)
             }
         }
@@ -219,6 +232,13 @@ class GameView(context: Context) : View(context) {
             val dx = x - ax
             val dy = y - a.y
             val d = max(hypot(dx, dy), 1e-4f)
+            if (attT < ZIP_TIME && d > zipTo + 1f) {
+                // grapple yank: pull grows with how far away you grabbed
+                val pull = ZIP_K * (d - zipTo)
+                vx -= dx / d * pull * dt
+                vy -= dy / d * pull * dt
+                ropeL = min(ropeL, d)
+            }
             if (y > a.y) {
                 var tx = -dy / d
                 var ty = dx / d
@@ -250,8 +270,6 @@ class GameView(context: Context) : View(context) {
                 if (vr > 0f) { vx -= vr * nx; vy -= vr * ny }
             }
         }
-        if (x < ORB_R) { x = ORB_R; vx = abs(vx) * 0.6f }
-        if (x > W - ORB_R) { x = W - ORB_R; vx = -abs(vx) * 0.6f }
         val sp = hypot(vx, vy)
         if (sp > VMAX) { vx *= VMAX / sp; vy *= VMAX / sp }
 
@@ -325,7 +343,11 @@ class GameView(context: Context) : View(context) {
         // camera keeps the orb a little below the middle of the screen
         val viewH = if (sc > 0f) height / sc else 200f
         val want = y - viewH * 0.58f
-        camY += (want - camY) * (1f - kotlin.math.exp(-dt * 5f))
+        val k = 1f - kotlin.math.exp(-dt * 5f)
+        camY += (want - camY) * k
+        // pan sideways only when the orb nears an edge, and drift back to centre otherwise
+        val wantX = 0f.coerceIn(x - W * 0.82f, x - W * 0.18f)
+        camX += (wantX - camX) * k
         val pit = particles.iterator()
         while (pit.hasNext()) {
             val p = pit.next()
@@ -382,12 +404,13 @@ class GameView(context: Context) : View(context) {
             val sy = ((stars[i * 3 + 1] * height - camY * sc * depth) % height + height) % height
             val tw = 0.5f + 0.5f * sin(t * (1f + stars[i * 3 + 2] * 3f) + i)
             fill.color = Color.argb((40 + 120 * stars[i * 3 + 2] * tw).toInt(), 255, 255, 255)
-            canvas.drawCircle(stars[i * 3] * width, sy, (0.6f + stars[i * 3 + 2]) * dp * 0.7f, fill)
+            val sx = ((stars[i * 3] * width - camX * sc * depth) % width + width) % width
+            canvas.drawCircle(sx, sy, (0.6f + stars[i * 3 + 2]) * dp * 0.7f, fill)
         }
 
         canvas.save()
         canvas.scale(sc, sc)
-        canvas.translate(0f, -camY)
+        canvas.translate(-camX, -camY)
         drawWorld(canvas)
         canvas.restore()
 
@@ -498,14 +521,16 @@ class GameView(context: Context) : View(context) {
         // the rising void
         if (voidY < bottom + 20f) {
             voidPath.reset()
-            voidPath.moveTo(-2f, bottom + 40f)
-            var wx = -2f
-            while (wx <= W + 2f) {
+            val left = camX - 4f
+            val right = camX + W + 4f
+            voidPath.moveTo(left, bottom + 40f)
+            var wx = left
+            while (wx <= right) {
                 val wy = voidY + sin(wx * 0.15f + t * 2f) * 2.2f + sin(wx * 0.05f - t * 1.3f) * 3f
                 voidPath.lineTo(wx, wy)
                 wx += 2f
             }
-            voidPath.lineTo(W + 2f, bottom + 40f)
+            voidPath.lineTo(right, bottom + 40f)
             voidPath.close()
             fill.color = Color.argb(70, 170, 60, 255)
             c.save(); c.translate(0f, -4f); c.drawPath(voidPath, fill); c.restore()
