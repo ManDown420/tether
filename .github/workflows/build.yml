@@ -6,6 +6,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # lets the workflow publish releases
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -25,3 +27,15 @@ jobs:
         with:
           name: Tether-v${{ env.APP_VERSION }}
           path: out/Tether-v${{ env.APP_VERSION }}.apk
+      - name: Publish a release anyone can download
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: Tether v${{ env.APP_VERSION }}
+          body: |
+            Download **Tether-v${{ env.APP_VERSION }}.apk** below and open it on an Android phone.
+            Android will ask you to allow installing apps from this source the first time.
+          files: out/Tether-v${{ env.APP_VERSION }}.apk
+          overwrite_files: true
+          make_latest: true

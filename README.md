@@ -25,3 +25,7 @@ keystone: Twin Tether, Star Dash, Second Wind) and power-ups (Comet, Magnet, Bub
 Each mode keeps separate scores, checkpoints and ghosts.
 
 Developer menu: tap the "Tether" title on the main menu 5 times quickly.
+
+## Download
+Latest version: https://github.com/ManDown420/Claudes-game-01/releases/latest
+(Download the .apk under "Assets" and open it on your Android phone.)
