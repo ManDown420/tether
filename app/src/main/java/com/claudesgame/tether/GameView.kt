@@ -46,7 +46,10 @@ class GameView(context: Context) : View(context) {
         const val W = 100f
         const val G = 120f          // gravity
         const val RANGE = 40f       // rope reach
-        const val REEL = 10f        // rope shortens this fast while held
+        const val REEL = 10f        // green stars reel you in at 3x this
+        const val LMAX = 46f        // longest you can let the rope out
+        const val ROPE_SPEED = 90f  // fastest the rope can reel in or out
+        const val DRAG_GAIN = 0.9f  // rope units per world unit of finger drag
         const val LMIN = 10f
         const val PUMP = 40f        // swing assist, like pumping your legs on a swing
         const val VMAX = 260f
@@ -88,6 +91,10 @@ class GameView(context: Context) : View(context) {
     private var ropeL = 0f
     private var zipTo = 0f       // rope length the grapple yanks toward right after grabbing
     private var camX = 0f
+    private var touchY = 0f        // finger position on screen (px)
+    private var ctrlY = 0f         // finger y when rope control started
+    private var baseL = 0f         // rope length when rope control started
+    private var ctrl = false       // true once the grapple yank is over and the finger steers the rope
     private var lastAnchor: Anchor? = null
     private var lastAnchorUntil = 0f
     private var holding = false
@@ -219,6 +226,7 @@ class GameView(context: Context) : View(context) {
                 att = a; attT = 0f; boosted = false
                 ropeL = hypot(a.x(t) - x, a.y - y)
                 zipTo = max(LMIN, ropeL * 0.45f)
+                ctrl = false
                 haptic(HapticFeedbackConstants.KEYBOARD_TAP)
             }
         }
@@ -228,16 +236,29 @@ class GameView(context: Context) : View(context) {
         if (a != null) {
             attT += dt
             val ax = a.x(t)
-            ropeL = max(LMIN, ropeL - (if (a.kind == AK.BOOST) REEL * 3f else REEL) * dt)
             val dx = x - ax
             val dy = y - a.y
             val d = max(hypot(dx, dy), 1e-4f)
-            if (attT < ZIP_TIME && d > zipTo + 1f) {
+            if (!ctrl && attT < ZIP_TIME && d > zipTo + 1f) {
                 // grapple yank: pull grows with how far away you grabbed
                 val pull = ZIP_K * (d - zipTo)
                 vx -= dx / d * pull * dt
                 vy -= dy / d * pull * dt
                 ropeL = min(ropeL, d)
+            } else {
+                if (!ctrl) {
+                    ctrl = true
+                    baseL = ropeL
+                    ctrlY = touchY
+                }
+                // drag up to reel in, drag down to let rope out
+                if (a.kind == AK.BOOST) baseL -= REEL * 3f * dt
+                val drag = (touchY - ctrlY) / max(sc, 1e-3f) * DRAG_GAIN
+                var want = baseL + drag
+                if (want < LMIN) { baseL = LMIN - drag; want = LMIN }
+                if (want > LMAX) { baseL = LMAX - drag; want = LMAX }
+                val stepL = ROPE_SPEED * dt
+                ropeL = if (want > ropeL) min(want, ropeL + stepL) else max(want, ropeL - stepL)
             }
             if (y > a.y) {
                 var tx = -dy / d
@@ -363,8 +384,9 @@ class GameView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> when (st) {
                 St.TITLE -> start()
                 St.OVER -> if (deathT > 0.8f && btnRect.contains(e.x, e.y)) start()
-                St.PLAY -> holding = true
+                St.PLAY -> { holding = true; touchY = e.y }
             }
+            MotionEvent.ACTION_MOVE -> touchY = e.y
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (st == St.PLAY) release()
         }
         return true
@@ -592,8 +614,8 @@ class GameView(context: Context) : View(context) {
 
     private fun drawTitle(c: Canvas) {
         val cx = width / 2f
-        val top = height * 0.2f
-        panel(c, top, top + 370 * dp)
+        val top = height * 0.16f
+        panel(c, top, top + 414 * dp)
         text.textAlign = Paint.Align.CENTER
         text.typeface = Typeface.DEFAULT_BOLD
         text.textSize = 50 * dp
@@ -605,6 +627,8 @@ class GameView(context: Context) : View(context) {
         val lines = listOf(
             "Hold anywhere to rope onto the",
             "nearest star. Swing. Let go to fling.",
+            "While holding, slide up to reel in,",
+            "slide down to let rope out.",
             "",
             "Climb as high as you can before",
             "the void catches you.",
@@ -619,11 +643,11 @@ class GameView(context: Context) : View(context) {
         }
         text.textSize = 14 * dp
         text.color = MUTED
-        c.drawText("best $bestEver · v$version", cx, top + 320 * dp, text)
+        c.drawText("best $bestEver · v$version", cx, top + 364 * dp, text)
         text.typeface = Typeface.DEFAULT_BOLD
         text.textSize = 18 * dp
         text.color = Color.argb((180 + 75 * sin(t * 3f)).toInt().coerceIn(0, 255), 255, 179, 71)
-        c.drawText("Tap to launch", cx, top + 350 * dp, text)
+        c.drawText("Tap to launch", cx, top + 394 * dp, text)
     }
 
     private fun drawOver(c: Canvas) {

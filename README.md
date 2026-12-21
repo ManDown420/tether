@@ -3,7 +3,7 @@
 A one-thumb climbing game by Claude. You are a glowing orb rising through an endless night sky.
 
 - **Hold** anywhere to rope onto the nearest star (a ring marks which one).
-- **Swing**: the rope slowly reels in while you hold, and you can pump the swing.
+- **Swing**: while holding, slide your finger up to reel in and down to let rope out.
 - **Let go** to fling yourself upward, then grab the next star.
 - A violet **void** rises from below and speeds up as you climb. Don't let it catch you.
 
