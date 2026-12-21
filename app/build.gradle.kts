@@ -11,10 +11,23 @@ android {
         applicationId = "com.claudesgame.tether"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
+    // One fixed key for every build, so a new version installs over the old one.
+    signingConfigs {
+        create("shared") {
+            storeFile = file("signing.keystore")
+            storePassword = "games-signing"
+            keyAlias = "games"
+            keyPassword = "games-signing"
+        }
+    }
+
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("shared")
+        }
         release { isMinifyEnabled = false }
     }
     compileOptions {
