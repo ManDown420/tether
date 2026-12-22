@@ -29,7 +29,7 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "1.7-web";
+const VERSION = "1.8-web";
 const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
 const SB_KEY = "sb_publishable__mQwX03JiDDI4IJvzOXUEA_aGGrjVfy";
 const PLATFORM = "web";
@@ -183,7 +183,7 @@ let camY = -110, camX = 0, shake = 0;
 // community leaderboard
 let nickname = store.get("nick", ""), postScores = store.get("post", true), devUsed = store.get("devUsed", false);
 let postMsg = "", postColor = MUTED, pendingGhost = null, raceName = "", pendingPost = null;
-let scoresView = "mine", commRange = 2, comm = { key: "", list: [], loading: false, error: "" }, commSel = -1, devNote = "";
+let scoresView = "mine", commRange = 2, commMode = 0, commDiff = -1, comm = { key: "", list: [], loading: false, error: "" }, commSel = -1, devNote = "";
 const trail = new Float32Array(TRAIL * 2);
 let trailN = 0, trailHead = 0;
 let tut = store.get("tutDone", false) ? 3 : 0, tutT = 0;
@@ -252,31 +252,43 @@ function sinceFor(rangeIdx) {
   if (rangeIdx === 0) d.setHours(0, 0, 0, 0); else d.setDate(d.getDate() - 7);
   return d.toISOString();
 }
+// community board: optional mode (0 all, 1 classic, 2 ascent) and difficulty (-1 all) filters;
+// keeps each player's best run within the filter
 function fetchBoard(force) {
-  const k = `${ascent ? "ascent" : "classic"}_${scoresTab}_${commRange}`;
-  if (!force && comm.key === k && (comm.loading || comm.list.length || comm.error)) return;
+  const k = `${commMode}_${commDiff}_${commRange}`;
+  if (!force && comm.key === k) return;
   comm = { key: k, list: [], loading: true, error: "" }; commSel = -1;
-  sb("rpc/get_board", { p_mode: ascent ? "ascent" : "classic", p_difficulty: scoresTab, p_since: sinceFor(commRange), p_limit: 50 })
-    .then(list => { if (comm.key === k) { comm.list = list || []; comm.loading = false; } })
-    .catch(e => { if (comm.key === k) { comm.error = String(e.message || e); comm.loading = false; } });
+  let q = "scores?select=id,created_at,nickname,mode,difficulty,platform,score,meters,dev_tools&order=score.desc&limit=400";
+  if (commMode) q += "&mode=eq." + (commMode === 1 ? "classic" : "ascent");
+  if (commDiff >= 0) q += "&difficulty=eq." + commDiff;
+  if (commRange < 2) q += "&created_at=gte." + encodeURIComponent(sinceFor(commRange));
+  sb(q).then(rows => {
+    if (comm.key !== k) return;
+    const seen = new Set(), list = [];
+    for (const r of rows || []) { if (!seen.has(r.nickname)) { seen.add(r.nickname); list.push(r); } }
+    comm.list = list; comm.loading = false;
+  }).catch(e => { if (comm.key === k) { comm.error = String(e.message || e); comm.loading = false; } });
 }
-function submitRun(s, m, dur, interactive) {
+function submitRun(s0, m0, dur, interactive) {
   pendingPost = null;
-  if (!postScores || startM !== 0) return;
+  if (!postScores) return;
+  // runs from a checkpoint count only what was climbed above it
+  const s = s0 - startM, m = m0 - startM;
+  if (s <= 0) return;
   const pk = `postedBest_${ascent ? "a" : "c"}_${diff}`;
   const prev = store.get(pk, 0);
   if (s <= prev) { postMsg = `Community: your posted best is ${prev}`; postColor = MUTED; return; }
   if (!nickname) {
-    if (!interactive) { pendingPost = { s, m, dur }; postMsg = "Tap Post score to join the community board"; postColor = SHARD_C; return; }
-    if (!askNick()) { pendingPost = { s, m, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED; return; }
+    if (!interactive) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Tap Post score to join the community board"; postColor = SHARD_C; return; }
+    if (!askNick()) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED; return; }
   }
   postMsg = "Posting to community board…"; postColor = MUTED;
-  const ghostB64 = recN * 4 <= 400000 ? b64FromFloats(rec.slice(0, recN)) : null;
+  const ghostB64 = startM === 0 && recN * 4 <= 400000 ? b64FromFloats(rec.slice(0, recN)) : null;
   sb("rpc/submit_score", {
     p_nickname: nickname, p_mode: ascent ? "ascent" : "classic", p_difficulty: diff, p_platform: PLATFORM,
     p_score: s, p_meters: m, p_sparks: sparkCount, p_best_combo: bestCombo, p_duration_s: Math.max(0.1, t),
     p_seed: seed, p_version: VERSION, p_dev_tools: ascent && devUsed, p_ghost: ghostB64,
-  }).then(() => { store.set(pk, s); postMsg = `Posted to the community board as ${nickname}`; postColor = SHARD_C; comm.key = ""; })
+  }).then(() => { store.set(pk, s); postMsg = startM > 0 ? `Posted ${s} (climb above ${startM} m) as ${nickname}` : `Posted to the community board as ${nickname}`; postColor = SHARD_C; comm.key = ""; })
     .catch(e => { postMsg = "Couldn't post: " + (e.message || e); postColor = "rgb(255,150,150)"; });
 }
 function raceCommunity(row) {
@@ -287,6 +299,7 @@ function raceCommunity(row) {
     const data = floatsFromB64(r.ghost);
     pendingGhost = { seed: Number(r.seed) >>> 0, startM: 0, score: row.score, meters: row.meters, data, n: data.length / 4 };
     raceName = row.nickname; devNote = "";
+    ascent = row.mode === "ascent"; diff = row.difficulty; refreshMode();
     startRun();
   }).catch(e => { devNote = "Couldn't download ghost: " + (e.message || e); });
 }
@@ -1036,20 +1049,29 @@ function drawScores() {
   panel(pad, Hpx * 0.06, Wpx - pad, Hpx - 20);
   let yy = Hpx * 0.06 + 44;
   label("High scores", cx, yy, 26, WARM, true);
-  yy += 18; label(ascent ? "Ascent mode" : "Classic mode", cx, yy, 13, MUTED);
+  yy += 18; label(scoresView === "community" ? "Everyone's best runs" : ascent ? "Your Ascent runs" : "Your Classic runs", cx, yy, 13, MUTED);
   yy += 10;
   const inner = Wpx - pad * 4, half = (inner - 8) / 2;
   button(pad * 2, yy, half, 38, "Mine", { selected: scoresView === "mine", size: 14 }, () => { scoresView = "mine"; });
   button(pad * 2 + half + 8, yy, half, 38, "Community", { selected: scoresView === "community", size: 14 }, () => { scoresView = "community"; fetchBoard(false); });
   yy += 46;
   const segW = (inner - 16) / 3;
-  for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 38, DIFFS[i].name, { selected: i === scoresTab, size: 14 }, () => { scoresTab = i; if (scoresView === "community") fetchBoard(false); });
-  yy += 46;
+  if (scoresView !== "community") {
+    for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 38, DIFFS[i].name, { selected: i === scoresTab, size: 14 }, () => { scoresTab = i; });
+    yy += 46;
+  } else {
+    const modes = ["All modes", "Classic", "Ascent"];
+    for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 32, modes[i], { selected: i === commMode, size: 13 }, () => { commMode = i; fetchBoard(false); });
+    yy += 38;
+    const s4 = (inner - 24) / 4, dn = ["All", "Easy", "Normal", "Hard"];
+    for (let i = 0; i < 4; i++) button(pad * 2 + i * (s4 + 8), yy, s4, 32, dn[i], { selected: i - 1 === commDiff, size: 13 }, () => { commDiff = i - 1; fetchBoard(false); });
+    yy += 38;
+  }
   const lx = pad * 2, rx = Wpx - pad * 2, bottomBtns = Hpx - 20 - 70;
   if (scoresView === "community") {
     const names = ["Today", "This week", "All-time"];
-    for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 34, names[i], { selected: i === commRange, size: 13 }, () => { commRange = i; fetchBoard(false); });
-    yy += 62;
+    for (let i = 0; i < 3; i++) button(pad * 2 + i * (segW + 8), yy, segW, 32, names[i], { selected: i === commRange, size: 13 }, () => { commRange = i; fetchBoard(false); });
+    yy += 58;
     fetchBoard(false);
     if (comm.loading) label("Loading…", cx, yy + 10, 15, MUTED);
     else if (comm.error) { label("Couldn't load the board:", cx, yy + 10, 14, "rgb(255,150,150)"); label(comm.error.slice(0, 48), cx, yy + 32, 12, MUTED); }
@@ -1062,14 +1084,15 @@ function drawScores() {
         const mine = e.nickname === nickname, col = i === 0 ? WARM : mine ? SHARD_C : INK;
         label(String(i + 1), lx, ry, 14, col, i === 0, "left");
         label(e.nickname + (e.dev_tools ? " (dev)" : ""), lx + 28, ry, 15, col, true, "left");
-        label(`${e.meters} m · ${e.platform === "android" ? "app" : "web"}`, rx - 64, ry, 12, MUTED, false, "right");
+        const tag = (commMode ? "" : (e.mode === "ascent" ? "Asc " : "Cls ")) + (commDiff >= 0 ? "" : DIFFS[e.difficulty].name[0] + " · ");
+        label(`${tag}${e.meters} m · ${e.platform === "android" ? "app" : "web"}`, rx - 58, ry, 12, MUTED, false, "right");
         label(String(e.score), rx, ry, 16, col, true, "right");
         buttons.push({ x: lx - 8, y: ry - 22, w: rx - lx + 16, h: rowH, action: () => { commSel = i; } });
       });
       const sel = comm.list[commSel];
       if (sel) {
-        const can = sel.has_ghost && sel.platform === PLATFORM;
-        button(pad * 2, bottomBtns - 52, inner, 44, can ? `Race ${sel.nickname}'s ghost` : sel.has_ghost ? "Ghost is from the Android app" : "No ghost saved for this run",
+        const can = sel.platform === PLATFORM;
+        button(pad * 2, bottomBtns - 52, inner, 44, can ? `Race ${sel.nickname}'s ghost` : "Ghost is from the Android app",
           { primary: can, enabled: can, size: 15 }, () => raceCommunity(sel));
       }
     }
