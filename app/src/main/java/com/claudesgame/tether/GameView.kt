@@ -169,6 +169,7 @@ class GameView(context: Context) : View(context) {
     private var ascent = prefs.getBoolean("ascent", false)
     private var diff = prefs.getInt("diff", 1).coerceIn(0, 2)
     private var startM = 0
+    private var heightOpen = false
     private var scoresTab = diff
     private var skillTab = 0
     private val buttons = ArrayList<Btn>()
@@ -324,7 +325,7 @@ class GameView(context: Context) : View(context) {
         sound.enabled = prefs.getBoolean("sound", true)
         for (s in SKILLS) ranks[s.id] = prefs.getInt("sk_${s.id}", 0)
         menuGhost = loadGhost(diff)
-        startM = maxStart()
+        startM = 0
         setupDemo()
     }
 
@@ -851,6 +852,8 @@ class GameView(context: Context) : View(context) {
     private fun rescue(msg: String) {
         att = null; att2 = null
         vy = -210f
+        // bounce back toward the middle of the play field, never away from it
+        vx = ((W / 2f - x) * 1.6f).coerceIn(-80f, 80f)
         voidY = y + 70f
         burst(x, y, SHARD_C, 30, 26f)
         shake = 2f
@@ -1646,33 +1649,37 @@ class GameView(context: Context) : View(context) {
             }
         }
 
-        // start height
+        // start height, behind its own button (everyone starts at 0 m by default)
         val g = menuGhost
         val race = racing && g != null
-        yy += 44 * dp + 32 * dp
-        label(c, "Start height", cx, yy, 13f, MUTED)
-        yy += 10 * dp
-        val cps = checkpoints(diff)
-        val idx = cps.indexOf(startM).coerceAtLeast(0)
-        val arrowW = 56 * dp
-        button(c, RectF(pad, yy, pad + arrowW, yy + 44 * dp), "‹", false, enabled = !race && idx > 0, size = 24f) {
-            startM = cps[idx - 1]
+        yy += 44 * dp + 14 * dp
+        val shownM = if (race && g != null) g.startM else startM
+        button(c, RectF(pad, yy, width - pad, yy + 44 * dp), "Start height: $shownM m ${if (heightOpen) "▴" else "▾"}", false,
+            selected = heightOpen, size = 14f) { heightOpen = !heightOpen }
+        yy += 54 * dp
+        if (heightOpen) {
+            val cps = checkpoints(diff)
+            val idx = cps.indexOf(startM).coerceAtLeast(0)
+            val arrowW = 56 * dp
+            button(c, RectF(pad, yy, pad + arrowW, yy + 44 * dp), "‹", false, enabled = !race && idx > 0, size = 24f) {
+                startM = cps[idx - 1]
+            }
+            button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 44 * dp), "›", false,
+                enabled = !race && idx < cps.size - 1, size = 24f) {
+                startM = cps[idx + 1]
+            }
+            label(c, "$shownM m", cx, yy + 30 * dp, 21f, INK, bold = true)
+            yy += 44 * dp + 20 * dp
+            val hint = when {
+                race -> "Racing the ghost starts where it started"
+                cps.size == 1 -> "Reach 100 m to unlock checkpoints"
+                else -> "Checkpoints unlock every 100 m you reach"
+            }
+            label(c, hint, cx, yy, 12f, MUTED)
+            yy += 12 * dp
         }
-        button(c, RectF(width - pad - arrowW, yy, width - pad, yy + 44 * dp), "›", false,
-            enabled = !race && idx < cps.size - 1, size = 24f) {
-            startM = cps[idx + 1]
-        }
-        label(c, "${if (race && g != null) g.startM else startM} m", cx, yy + 30 * dp, 21f, INK, bold = true)
-        yy += 44 * dp + 20 * dp
-        val hint = when {
-            race -> "Racing the ghost starts where it started"
-            cps.size == 1 -> "Reach 100 m to unlock checkpoints"
-            else -> "Checkpoints unlock every 100 m you reach"
-        }
-        label(c, hint, cx, yy, 12f, MUTED)
 
         // ghost toggle
-        yy += 12 * dp
         if (g == null) {
             button(c, RectF(pad, yy, width - pad, yy + 44 * dp), "Ghost: set a best score to record one", false,
                 enabled = false, size = 13f) {}
