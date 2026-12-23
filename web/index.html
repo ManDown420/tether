@@ -29,7 +29,7 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "2.0-web";
+const VERSION = "2.1-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
 const SLING_CD = 8, SLING_V = 230, SLING_PULL = 120, SLING_HOLD = 1.5, SLING_SLOW = 0.2;
 const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
@@ -52,6 +52,7 @@ const SKILLS = [
   ["yank", 0, "Hard Yank", "Long grabs pull you in harder", 3],
   ["slack", 0, "Featherline", "Let out more rope (+6 per rank)", 2],
   ["twin", 0, "Slingshot", "On a rope, a second finger slows time: pull back, let go to launch (8 s cooldown)", 1, true],
+  ["steady", 0, "Steady Hand", "+0.5 s to aim the Slingshot per rank", 3, false, "twin"],
   ["pump", 1, "Power Pump", "Swings build speed faster", 3],
   ["fling", 1, "Strong Fling", "+4% fling speed per rank", 3],
   ["air", 1, "Air Control", "Slide while airborne to drift", 2],
@@ -62,7 +63,7 @@ const SKILLS = [
   ["cap", 2, "Combo Cap", "Combos climb 1x higher per rank", 2],
   ["ward", 2, "Void Ward", "Void starts lower, rises 4% slower", 3],
   ["wind", 2, "Second Wind", "Once per run the void spits you back up", 1, true],
-].map(([id, branch, name, desc, max, keystone]) => ({ id, branch, name, desc, max, keystone: !!keystone }));
+].map(([id, branch, name, desc, max, keystone, after]) => ({ id, branch, name, desc, max, keystone: !!keystone, after }));
 const PU_NAMES = { [PU_COMET]: "Comet", [PU_MAGNET]: "Magnet", [PU_BUBBLE]: "Bubble", [PU_SLOW]: "Slow-mo" };
 const PU_RGB = { [PU_COMET]: [255, 120, 80], [PU_MAGNET]: [255, 220, 90], [PU_BUBBLE]: [140, 220, 255], [PU_SLOW]: [190, 150, 255] };
 const SKY_M = [0, 200, 450, 800];
@@ -311,7 +312,9 @@ function raceCommunity(row) {
 const rank = id => ranks[id] || 0;
 const sk = id => ascent ? rank(id) : 0;
 const cost = (s, next) => devFree ? 0 : s.keystone ? 5 : next;
-const unlocked = s => !s.keystone || SKILLS.filter(o => o.branch === s.branch && !o.keystone).every(o => rank(o.id) >= 1);
+// advanced skills need their parent; keystones need one rank in every regular skill of the branch
+const unlocked = s => s.after ? rank(s.after) >= 1 : !s.keystone || SKILLS.filter(o => o.branch === s.branch && !o.keystone && !o.after).every(o => rank(o.id) >= 1);
+const slingHold = () => SLING_HOLD + 0.5 * sk("steady");
 function setRank(id, r) { ranks[id] = r; store.set("sk_" + id, r); }
 function addSp(n) { sp = Math.max(0, sp + n); store.set("sp", sp); }
 function buy(s) {
@@ -669,7 +672,7 @@ function pause() { if (st === "PLAY") { holding = false; sling = null; go("PAUSE
 function update(dt) {
   stT += dt; titleTapT += dt; shake = Math.max(0, shake - dt * 4);
   if (st === "PLAY") {
-    if (sling) { sling.rt += dt; if (sling.rt > SLING_HOLD) cancelSling(true); }
+    if (sling) { sling.rt += dt; if (sling.rt > slingHold()) cancelSling(true); }
     const simDt = (slowT > 0 ? dt * 0.5 : dt) * (sling ? SLING_SLOW : 1);
     if (slowT > 0) slowT -= dt;
     acc += simDt;
@@ -948,16 +951,20 @@ function drawWorld() {
       ctx.beginPath(); ctx.arc(x, y, ORB_R * 1.9, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - slingCd / SLING_CD)); ctx.stroke();
     }
     if (sling) {
-      const { power, ang } = slingAim(), L = 8 + 34 * power, c = [255, 210 - 150 * power, 120 - 90 * power];
-      ctx.lineWidth = 0.35; ctx.strokeStyle = "rgba(255,230,190,0.5)";
-      line(x, y, x - Math.cos(ang) * 6 * power, y - Math.sin(ang) * 6 * power);
-      for (let i = 0; i < 10; i++) {
-        const u0 = i / 10, u1 = u0 + 0.06;
-        ctx.lineWidth = 0.7 - 0.04 * i; ctx.strokeStyle = rgba(c[0], c[1], c[2], 0.95 - 0.07 * i);
-        line(x + Math.cos(ang) * L * u0, y + Math.sin(ang) * L * u0, x + Math.cos(ang) * L * u1, y + Math.sin(ang) * L * u1);
-      }
-      ctx.lineWidth = 0.5; ctx.strokeStyle = rgba(c[0], c[1], c[2], 0.8);
-      ctx.beginPath(); ctx.arc(x, y, ORB_R * 2.2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - sling.rt / SLING_HOLD)); ctx.stroke();
+      // aim arrow: dark outline under a bright shaft and head, longer and redder with power
+      const { power, ang } = slingAim(), L = 10 + 34 * power, c = [255, 225 - 165 * power, 110 - 80 * power];
+      const ca = Math.cos(ang), sa = Math.sin(ang), x0 = x + ca * ORB_R * 1.3, y0 = y + sa * ORB_R * 1.3;
+      const tx = x + ca * L, ty = y + sa * L, hl = 4.2, hw = 2.6, bx = tx - ca * hl, by = ty - sa * hl;
+      const head = () => { ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(bx - sa * hw, by + ca * hw); ctx.lineTo(bx + sa * hw, by - ca * hw); ctx.closePath(); };
+      ctx.lineCap = "round";
+      ctx.lineWidth = 0.4; ctx.strokeStyle = "rgba(255,235,200,0.6)"; line(x, y, x - ca * 7 * power, y - sa * 7 * power);
+      ctx.lineWidth = 2.3; ctx.strokeStyle = "rgba(10,6,24,0.7)"; line(x0, y0, bx, by);
+      head(); ctx.lineWidth = 1.2; ctx.lineJoin = "round"; ctx.stroke();
+      ctx.lineWidth = 1.15; ctx.strokeStyle = rgba(c[0], c[1], c[2], 1); line(x0, y0, bx, by);
+      head(); ctx.fillStyle = rgba(c[0], c[1], c[2], 1); ctx.fill();
+      ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+      ctx.lineWidth = 0.55; ctx.strokeStyle = rgba(c[0], c[1], c[2], 0.85);
+      ctx.beginPath(); ctx.arc(x, y, ORB_R * 2.2, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (1 - sling.rt / slingHold())); ctx.stroke();
     }
   }
 
@@ -1047,7 +1054,7 @@ function drawSkills() {
     rrect(pad, top, Wpx - pad * 2, cardH, 16); ctx.fillStyle = s.keystone ? "rgba(40,26,64,0.92)" : PANEL; ctx.fill();
     if (s.keystone) { ctx.lineWidth = 1.5; ctx.strokeStyle = r > 0 ? WARM : "rgba(255,179,71,0.47)"; ctx.stroke(); }
     label((s.keystone ? "★ " : "") + s.name, pad + 16, top + 26, 16, !open ? MUTED : r > 0 ? WARM : INK, true, "left");
-    label(open ? s.desc : `Needs 1 rank in every other ${BRANCHES[s.branch]} skill`, pad + 16, top + 46, 12, MUTED, false, "left");
+    label(open ? s.desc : s.after ? `Needs ${SKILLS.find(o => o.id === s.after).name}` : `Needs 1 rank in every other ${BRANCHES[s.branch]} skill`, pad + 16, top + 46, 12, MUTED, false, "left");
     for (let k = 0; k < s.max; k++) { ctx.fillStyle = k < r ? WARM : "rgba(255,255,255,0.24)"; circle(pad + 22 + k * 16, top + cardH - 16, 5); }
     const bx = Wpx - pad - 92, by = top + cardH / 2 - 20;
     if (r >= s.max) label("Maxed", bx + 40, by + 25, 14, WARM, true);

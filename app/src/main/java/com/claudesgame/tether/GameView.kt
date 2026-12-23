@@ -76,7 +76,7 @@ class GameView(context: Context) : View(context) {
 
     private class Skill(
         val id: String, val branch: Int, val name: String, val desc: String,
-        val max: Int, val keystone: Boolean = false,
+        val max: Int, val keystone: Boolean = false, val after: String? = null,
     )
 
     companion object {
@@ -135,6 +135,7 @@ class GameView(context: Context) : View(context) {
             Skill("yank", 0, "Hard Yank", "Long grabs pull you in harder", 3),
             Skill("slack", 0, "Featherline", "Let out more rope (+6 per rank)", 2),
             Skill("twin", 0, "Slingshot", "On a rope, a second finger slows time: pull back, let go to launch (8 s cooldown)", 1, true),
+            Skill("steady", 0, "Steady Hand", "+0.5 s to aim the Slingshot per rank", 3, after = "twin"),
             Skill("pump", 1, "Power Pump", "Swings build speed faster", 3),
             Skill("fling", 1, "Strong Fling", "+4% fling speed per rank", 3),
             Skill("air", 1, "Air Control", "Slide while airborne to drift", 2),
@@ -553,8 +554,10 @@ class GameView(context: Context) : View(context) {
     private fun skill(id: String) = SKILLS.first { it.id == id }
     private fun cost(s: Skill, next: Int) = if (devFree) 0 else if (s.keystone) 5 else next
 
-    private fun unlocked(s: Skill) = !s.keystone ||
-        SKILLS.filter { it.branch == s.branch && !it.keystone }.all { rank(it.id) >= 1 }
+    // advanced skills need their parent; keystones need one rank in every regular skill of the branch
+    private fun unlocked(s: Skill) = s.after?.let { rank(it) >= 1 } ?: !s.keystone ||
+        SKILLS.filter { it.branch == s.branch && !it.keystone && it.after == null }.all { rank(it.id) >= 1 }
+    private fun slingHold() = SLING_HOLD + 0.5f * sk("steady")
 
     private fun setRank(id: String, r: Int) {
         ranks[id] = r
@@ -1107,7 +1110,7 @@ class GameView(context: Context) : View(context) {
         shake = max(0f, shake - dt * 4f)
         when (st) {
             St.PLAY -> {
-                sling?.let { it.rt += dt; if (it.rt > SLING_HOLD) cancelSling(true) }
+                sling?.let { it.rt += dt; if (it.rt > slingHold()) cancelSling(true) }
                 val simDt = (if (slowT > 0f) dt * 0.5f else dt) * (if (sling != null) SLING_SLOW else 1f)
                 if (slowT > 0f) slowT -= dt
                 acc += simDt
@@ -1510,25 +1513,46 @@ class GameView(context: Context) : View(context) {
             }
             sling?.let { s ->
                 val (power, ang) = slingAim(s)
-                val len = 8f + 34f * power
-                val cg = (210 - 150 * power).toInt()
-                val cb = (120 - 90 * power).toInt()
+                // aim arrow: dark outline under a bright shaft and head, longer and redder with power
+                val len = 10f + 34f * power
+                val cg = (225 - 165 * power).toInt()
+                val cb = (110 - 80 * power).toInt()
                 val ca = cos(ang)
                 val sa = sin(ang)
-                stroke.strokeWidth = 0.35f
-                stroke.color = Color.argb(128, 255, 230, 190)
-                c.drawLine(0f, 0f, -ca * 6f * power, -sa * 6f * power, stroke)
-                for (k in 0 until 10) {
-                    val u0 = k / 10f
-                    val u1 = u0 + 0.06f
-                    stroke.strokeWidth = 0.7f - 0.04f * k
-                    stroke.color = Color.argb(((0.95f - 0.07f * k) * 255).toInt(), 255, cg, cb)
-                    c.drawLine(ca * len * u0, sa * len * u0, ca * len * u1, sa * len * u1, stroke)
+                val x0 = ca * ORB_R * 1.3f
+                val y0 = sa * ORB_R * 1.3f
+                val tx = ca * len
+                val ty = sa * len
+                val hl = 4.2f
+                val hw = 2.6f
+                val bx = tx - ca * hl
+                val by = ty - sa * hl
+                val head = Path().apply {
+                    moveTo(tx, ty); lineTo(bx - sa * hw, by + ca * hw); lineTo(bx + sa * hw, by - ca * hw); close()
                 }
+                val oldCap = stroke.strokeCap
+                val oldJoin = stroke.strokeJoin
+                stroke.strokeCap = Paint.Cap.ROUND
+                stroke.strokeJoin = Paint.Join.ROUND
+                stroke.strokeWidth = 0.4f
+                stroke.color = Color.argb(150, 255, 235, 200)
+                c.drawLine(0f, 0f, -ca * 7f * power, -sa * 7f * power, stroke)
+                stroke.strokeWidth = 2.3f
+                stroke.color = Color.argb(180, 10, 6, 24)
+                c.drawLine(x0, y0, bx, by, stroke)
+                stroke.strokeWidth = 1.2f
+                c.drawPath(head, stroke)
+                stroke.strokeWidth = 1.15f
+                stroke.color = Color.rgb(255, cg, cb)
+                c.drawLine(x0, y0, bx, by, stroke)
+                fill.color = Color.rgb(255, cg, cb)
+                c.drawPath(head, fill)
+                stroke.strokeCap = oldCap
+                stroke.strokeJoin = oldJoin
                 val r2 = ORB_R * 2.2f
-                stroke.strokeWidth = 0.5f
-                stroke.color = Color.argb(200, 255, cg, cb)
-                c.drawArc(RectF(-r2, -r2, r2, r2), -90f, 360f * (1f - s.rt / SLING_HOLD), false, stroke)
+                stroke.strokeWidth = 0.55f
+                stroke.color = Color.argb(215, 255, cg, cb)
+                c.drawArc(RectF(-r2, -r2, r2, r2), -90f, 360f * (1f - s.rt / slingHold()), false, stroke)
             }
             c.restore()
         }
@@ -1828,7 +1852,7 @@ class GameView(context: Context) : View(context) {
             }
             val nameCol = if (!open) MUTED else if (r > 0) WARM else INK
             label(c, (if (s.keystone) "★ " else "") + s.name, pad + 16 * dp, top + 26 * dp, 16f, nameCol, bold = true, align = Paint.Align.LEFT)
-            label(c, if (open) s.desc else "Needs 1 rank in every other ${BRANCHES[s.branch]} skill",
+            label(c, if (open) s.desc else if (s.after != null) "Needs ${SKILLS.first { it.id == s.after }.name}" else "Needs 1 rank in every other ${BRANCHES[s.branch]} skill",
                 pad + 16 * dp, top + 46 * dp, 12f, MUTED, align = Paint.Align.LEFT)
             // rank pips
             for (k in 0 until s.max) {
