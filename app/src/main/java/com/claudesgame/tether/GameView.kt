@@ -32,6 +32,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -99,6 +100,12 @@ class GameView(context: Context) : View(context) {
         const val COMBO_WINDOW = 1.3f
         const val GHOST_DT = 1f / 30f
         const val DASH_COOLDOWN = 6f
+        // slingshot keystone: slow time, pull back with a second finger, release to launch
+        const val SLING_CD = 8f
+        const val SLING_V = 230f
+        const val SLING_PULL = 120f   // dp of pull for full power
+        const val SLING_HOLD = 1.5f
+        const val SLING_SLOW = 0.2f
 
         const val SPARK = 0
         const val SHARD = 1
@@ -127,9 +134,9 @@ class GameView(context: Context) : View(context) {
             Skill("reel", 0, "Quick Reel", "Reel in and let out faster", 3),
             Skill("yank", 0, "Hard Yank", "Long grabs pull you in harder", 3),
             Skill("slack", 0, "Featherline", "Let out more rope (+6 per rank)", 2),
-            Skill("twin", 0, "Twin Tether", "A second finger fires a second rope", 1, true),
+            Skill("twin", 0, "Slingshot", "On a rope, a second finger slows time: pull back, let go to launch (8 s cooldown)", 1, true),
             Skill("pump", 1, "Power Pump", "Swings build speed faster", 3),
-            Skill("fling", 1, "Slingshot", "+4% fling speed per rank", 3),
+            Skill("fling", 1, "Strong Fling", "+4% fling speed per rank", 3),
             Skill("air", 1, "Air Control", "Slide while airborne to drift", 2),
             Skill("feather", 1, "Featherfall", "Caps how fast you can fall", 2),
             Skill("dash", 1, "Star Dash", "Double-tap mid-air for an upward burst", 1, true),
@@ -239,6 +246,9 @@ class GameView(context: Context) : View(context) {
     private var windLeft = false
     private var shield = false
     private var dashCd = 0f
+    private class Sling(val id: Int, val ox: Float, val oy: Float, var px: Float, var py: Float, var rt: Float = 0f)
+    private var sling: Sling? = null
+    private var slingCd = 0f
     private var cometT = 0f
     private var magnetT = 0f
     private var slowT = 0f
@@ -617,7 +627,7 @@ class GameView(context: Context) : View(context) {
         lastRelease = -10f; airborne = false
         nextMilestone = fromM / 100 * 100 + 100
         windLeft = sk("wind") > 0
-        shield = false; dashCd = 0f; cometT = 0f; magnetT = 0f; slowT = 0f
+        shield = false; dashCd = 0f; cometT = 0f; magnetT = 0f; slowT = 0f; sling = null; slingCd = 0f
         camY = y0 - 110f; camX = 0f
         trailN = 0
         generate()
@@ -734,6 +744,7 @@ class GameView(context: Context) : View(context) {
             if (cometT > 0f) cometT -= dt
             if (magnetT > 0f) magnetT -= dt
             if (dashCd > 0f) dashCd -= dt
+            if (slingCd > 0f) slingCd -= dt
         }
 
         if (holding && att == null && cometT <= 0f) {
@@ -741,14 +752,17 @@ class GameView(context: Context) : View(context) {
             if (a != null) grab(a)
         }
 
-        if (cometT > 0f) {
+        val aiming = !demo && sling != null
+        if (aiming) {
+            vx = 0f; vy = 0f   // the ball holds still while you aim
+        } else if (cometT > 0f) {
             att = null; att2 = null
             vy = min(vy, -170f)
             vx *= 1f - 2f * dt
         } else {
             vy += G * dt
         }
-        val a = att
+        val a = if (aiming) null else att
         if (a != null) {
             attT += dt
             val ax = a.x(t)
@@ -791,7 +805,7 @@ class GameView(context: Context) : View(context) {
                 shake = max(shake, 1.2f)
                 haptic(HapticFeedbackConstants.LONG_PRESS)
             }
-        } else if (!demo && holding && airAcc > 0f && att2 == null && cometT <= 0f) {
+        } else if (!demo && !aiming && holding && airAcc > 0f && att2 == null && cometT <= 0f) {
             // air control: slide sideways to drift
             val steer = ((touchX - downX) / (60f * dp)).coerceIn(-1f, 1f)
             vx += steer * airAcc * dt
@@ -850,6 +864,7 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun rescue(msg: String) {
+        sling = null
         att = null; att2 = null
         vy = -210f
         // bounce back toward the middle of the play field, never away from it
@@ -913,6 +928,39 @@ class GameView(context: Context) : View(context) {
         sound.play("grab", 0.8f, 0.8f + dist / 80f)
         haptic(HapticFeedbackConstants.KEYBOARD_TAP)
         if (tut == 0) { tut = 1; tutT = 0f }
+    }
+
+    // aim: pull direction and power, with a wobble that grows with power (the wobble is real)
+    private fun slingAim(s: Sling): Pair<Float, Float> {
+        val dx = s.ox - s.px
+        val dy = s.oy - s.py
+        val power = min(1f, hypot(dx, dy) / (SLING_PULL * dp))
+        val wob = power * power * 0.38f * (sin(stT * 23f) * 0.6f + sin(stT * 37f + 1.3f) * 0.4f)
+        return power to (atan2(dy, dx) + wob)
+    }
+
+    private fun fireSling() {
+        val s = sling ?: return
+        val (power, ang) = slingAim(s)
+        if (power < 0.12f) { sling = null; return }
+        sling = null
+        slingCd = SLING_CD
+        val v = SLING_V * (0.35f + 0.65f * power)
+        vx = cos(ang) * v; vy = sin(ang) * v
+        att?.let { lastAnchor = it; lastAnchorUntil = t + 0.4f }
+        att = null; att2 = null
+        holding = false
+        airborne = true
+        lastRelease = t
+        burst(x, y, Color.rgb(255, 200, 120), 22, 30f)
+        sound.play("boost", 0.9f, 1.2f)
+        shake = max(shake, 1f)
+        haptic(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    private fun cancelSling(timedOut: Boolean) {
+        sling = null
+        if (timedOut) { slingCd = SLING_CD * 0.5f; floater("Slingshot slipped", MUTED) }
     }
 
     private fun release() {
@@ -989,6 +1037,7 @@ class GameView(context: Context) : View(context) {
     private fun go(s: St) {
         st = s
         stT = 0f
+        if (s != St.PLAY) sling = null
     }
 
     private fun startRun() {
@@ -1058,7 +1107,8 @@ class GameView(context: Context) : View(context) {
         shake = max(0f, shake - dt * 4f)
         when (st) {
             St.PLAY -> {
-                val simDt = if (slowT > 0f) dt * 0.5f else dt
+                sling?.let { it.rt += dt; if (it.rt > SLING_HOLD) cancelSling(true) }
+                val simDt = (if (slowT > 0f) dt * 0.5f else dt) * (if (sling != null) SLING_SLOW else 1f)
                 if (slowT > 0f) slowT -= dt
                 acc += simDt
                 while (acc >= STEP && st == St.PLAY) {
@@ -1136,31 +1186,33 @@ class GameView(context: Context) : View(context) {
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Twin Tether: a second finger fires a second rope
-                if (st == St.PLAY && sk("twin") > 0 && att != null && att2 == null) {
-                    val b = target(att)
-                    if (b != null) {
-                        att2 = b
-                        rope2L = hypot(b.x(t) - x, b.y - y)
-                        sound.play("grab", 0.7f, 1.3f)
-                        haptic(HapticFeedbackConstants.KEYBOARD_TAP)
-                    }
+                // Slingshot: a second finger slows time and loads a shot
+                if (st == St.PLAY && sk("twin") > 0 && att != null && sling == null && slingCd <= 0f && cometT <= 0f) {
+                    val i = e.actionIndex
+                    sling = Sling(e.getPointerId(i), e.getX(i), e.getY(i), e.getX(i), e.getY(i))
+                    sound.play("grab", 0.7f, 0.7f)
+                    haptic(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val id = e.getPointerId(e.actionIndex)
                 if (st == St.PLAY) {
                     if (id == primaryId) {
+                        if (sling != null) cancelSling(false)
                         release()
                         primaryId = -1
-                    } else {
-                        att2 = null
+                    } else if (sling?.id == id) {
+                        fireSling()
                     }
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 val i = e.findPointerIndex(primaryId)
                 if (i >= 0) { touchX = e.getX(i); touchY = e.getY(i) }
+                sling?.let { s ->
+                    val j = e.findPointerIndex(s.id)
+                    if (j >= 0) { s.px = e.getX(j); s.py = e.getY(j) }
+                }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (st == St.PLAY) release()
         }
@@ -1449,6 +1501,34 @@ class GameView(context: Context) : View(context) {
                 stroke.strokeWidth = 0.25f
                 stroke.color = Color.argb(60, 255, 220, 90)
                 c.drawCircle(0f, 0f, 32f * ((t * 0.8f) % 1f), stroke)
+            }
+            val ring = ORB_R * 1.9f
+            if (inRun && sk("twin") > 0 && slingCd > 0f && sling == null) {
+                stroke.strokeWidth = 0.45f
+                stroke.color = Color.argb(140, 255, 200, 120)
+                c.drawArc(RectF(-ring, -ring, ring, ring), -90f, 360f * (1f - slingCd / SLING_CD), false, stroke)
+            }
+            sling?.let { s ->
+                val (power, ang) = slingAim(s)
+                val len = 8f + 34f * power
+                val cg = (210 - 150 * power).toInt()
+                val cb = (120 - 90 * power).toInt()
+                val ca = cos(ang)
+                val sa = sin(ang)
+                stroke.strokeWidth = 0.35f
+                stroke.color = Color.argb(128, 255, 230, 190)
+                c.drawLine(0f, 0f, -ca * 6f * power, -sa * 6f * power, stroke)
+                for (k in 0 until 10) {
+                    val u0 = k / 10f
+                    val u1 = u0 + 0.06f
+                    stroke.strokeWidth = 0.7f - 0.04f * k
+                    stroke.color = Color.argb(((0.95f - 0.07f * k) * 255).toInt(), 255, cg, cb)
+                    c.drawLine(ca * len * u0, sa * len * u0, ca * len * u1, sa * len * u1, stroke)
+                }
+                val r2 = ORB_R * 2.2f
+                stroke.strokeWidth = 0.5f
+                stroke.color = Color.argb(200, 255, cg, cb)
+                c.drawArc(RectF(-r2, -r2, r2, r2), -90f, 360f * (1f - s.rt / SLING_HOLD), false, stroke)
             }
             c.restore()
         }
@@ -2041,6 +2121,7 @@ class GameView(context: Context) : View(context) {
         if (shield) active.add("Bubble" to (PU_COLORS[PU_BUBBLE] ?: WARM))
         if (windLeft) active.add("Second Wind ready" to SHARD_C)
         if (sk("dash") > 0) active.add((if (dashCd > 0f) "Dash ${"%.1f".format(dashCd)}s" else "Dash ready") to Color.rgb(255, 230, 150))
+        if (sk("twin") > 0) active.add((if (slingCd > 0f) "Sling ${"%.1f".format(slingCd)}s" else "Sling ready") to Color.rgb(255, 200, 120))
         if (active.isNotEmpty() && (st == St.PLAY || st == St.PAUSE)) {
             label(c, active.joinToString("   ") { it.first }, width / 2f, row, 13f, active[0].second, bold = true)
         }
