@@ -1744,13 +1744,6 @@ class GameView(context: Context) : View(context) {
         val bw = width - pad * 2
         var yy = max(height * 0.08f, 64 * dp)
         label(c, "Tether", cx, yy, 54f, WARM, bold = true)
-        // tapping the title 5 times quickly opens the developer menu
-        buttons.add(Btn(RectF(cx - 95 * dp, yy - 50 * dp, cx + 95 * dp, yy + 8 * dp)) {
-            if (titleTapT > 2f) titleTaps = 0
-            titleTaps++
-            titleTapT = 0f
-            if (titleTaps >= 5) { titleTaps = 0; go(St.DEV) }
-        })
         // options (Classic mode lives here), top left
         button(c, RectF(16 * dp, 20 * dp, 108 * dp, 60 * dp), "Options", false, size = 14f) { optionsOpen = true }
         yy += 26 * dp
