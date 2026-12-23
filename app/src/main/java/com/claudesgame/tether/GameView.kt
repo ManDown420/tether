@@ -555,8 +555,11 @@ class GameView(context: Context) : View(context) {
     private fun cost(s: Skill, next: Int) = if (devFree) 0 else if (s.keystone) 5 else next
 
     // advanced skills need their parent; keystones need one rank in every regular skill of the branch
-    private fun unlocked(s: Skill) = s.after?.let { rank(it) >= 1 } ?: !s.keystone ||
-        SKILLS.filter { it.branch == s.branch && !it.keystone && it.after == null }.all { rank(it.id) >= 1 }
+    private fun unlocked(s: Skill): Boolean {
+        val parent = s.after
+        if (parent != null) return rank(parent) >= 1
+        return !s.keystone || SKILLS.filter { it.branch == s.branch && !it.keystone && it.after == null }.all { rank(it.id) >= 1 }
+    }
     private fun slingHold() = SLING_HOLD + 0.5f * sk("steady")
 
     private fun setRank(id: String, r: Int) {
