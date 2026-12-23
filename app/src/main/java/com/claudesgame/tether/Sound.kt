@@ -9,11 +9,14 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** Sound effects are synthesized in code at startup; the music theme is res/raw/music.ogg. */
+/** Sound effects are synthesized in code at startup. Music: three variations of the theme in res/raw
+ *  (menu, climb, and danger, which plays in sync with climb and fades in as the void gets close). */
 class Sound(private val context: Context) {
     var enabled = true
         set(v) {
@@ -23,22 +26,62 @@ class Sound(private val context: Context) {
     var sfxVol = 0.8f
     var musicOn = true
         set(v) { field = v; syncMusic() }
-    var musicVol = 0.6f
-        set(v) { field = v; player?.setVolume(v, v) }
-    private var player: MediaPlayer? = null
+    var musicVol = 0.7f
+        set(v) { field = v; applyVolumes() }
+    private var menuP: MediaPlayer? = null
+    private var climbP: MediaPlayer? = null
+    private var dangerP: MediaPlayer? = null
     private var hostPaused = false
+    // current (smoothed) and target levels for each track
+    private var lvMenu = 0f; private var lvClimb = 0f; private var lvDanger = 0f
+    private var tgMenu = 1f; private var tgClimb = 0f; private var tgDanger = 0f
+    private var dangerSm = 0f
+
+    private fun make(res: Int) = MediaPlayer.create(context, res)?.apply { isLooping = true; setVolume(0f, 0f) }
 
     private fun syncMusic() {
-        if (musicOn && !hostPaused) {
-            if (player == null) {
-                player = MediaPlayer.create(context, R.raw.music)?.apply {
-                    isLooping = true
-                    setVolume(musicVol, musicVol)
-                }
-            }
-            player?.let { if (!it.isPlaying) it.start() }
+        val play = musicOn && !hostPaused
+        if (play) {
+            if (menuP == null) menuP = make(R.raw.music_menu)
+            if (climbP == null) climbP = make(R.raw.music_climb)
+            if (dangerP == null) dangerP = make(R.raw.music_danger)
+            for (p in listOf(menuP, climbP, dangerP)) p?.let { if (!it.isPlaying) it.start() }
+            applyVolumes()
         } else {
-            player?.let { if (it.isPlaying) it.pause() }
+            for (p in listOf(menuP, climbP, dangerP)) p?.let { if (it.isPlaying) it.pause() }
+        }
+    }
+
+    private fun applyVolumes() {
+        val v = musicVol
+        menuP?.setVolume(lvMenu * v, lvMenu * v)
+        climbP?.setVolume(lvClimb * v, lvClimb * v)
+        dangerP?.setVolume(lvDanger * v, lvDanger * v)
+    }
+
+    /** Every climb starts the climb and danger tracks together from bar 1, so they stay in sync. */
+    fun restartRun() {
+        if (!musicOn || hostPaused) return
+        climbP?.seekTo(0); dangerP?.seekTo(0)
+        climbP?.let { if (!it.isPlaying) it.start() }
+        dangerP?.let { if (!it.isPlaying) it.start() }
+    }
+
+    /** scene: 0 menu, 1 run, 2 pause, 3 game over; danger 0..1. Call every frame. */
+    fun musicTick(dt: Float, scene: Int, danger: Float) {
+        dangerSm += (danger - dangerSm) * min(1f, dt * 3f)
+        val run = when (scene) { 1 -> 1f; 2 -> 0.55f; 3 -> 0.6f; else -> 0f }
+        val d = if (scene == 3) 0f else dangerSm
+        tgMenu = if (scene == 0) 1f else 0f
+        tgClimb = run * (1f - 0.35f * d)
+        tgDanger = run * d
+        val k = min(1f, dt * 2.5f)
+        val nm = lvMenu + (tgMenu - lvMenu) * k
+        val nc = lvClimb + (tgClimb - lvClimb) * k
+        val nd = lvDanger + (tgDanger - lvDanger) * min(1f, dt * 4f)
+        if (abs(nm - lvMenu) + abs(nc - lvClimb) + abs(nd - lvDanger) > 0.002f) {
+            lvMenu = nm; lvClimb = nc; lvDanger = nd
+            applyVolumes()
         }
     }
 
@@ -118,8 +161,8 @@ class Sound(private val context: Context) {
     }
 
     fun release() {
-        player?.release()
-        player = null
+        for (p in listOf(menuP, climbP, dangerP)) p?.release()
+        menuP = null; climbP = null; dangerP = null
         pool.release()
     }
 }

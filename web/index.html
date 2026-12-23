@@ -29,9 +29,9 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "2.5-web";
+const VERSION = "2.6-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
-const MUSIC_LOOP = 16 * 16 * 60 / 112 / 4;   // 16 bars at 112 BPM
+const MUSIC = { menu: 16 * 16 * 60 / 88 / 4, climb: 16 * 16 * 60 / 112 / 4, danger: 16 * 16 * 60 / 112 / 4 };   // loop lengths: 16 bars each
 const SLING_CD = 8, SLING_V = 230, SLING_PULL = 120, SLING_HOLD = 1.5, SLING_SLOW = 0.2;
 const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
 const SB_KEY = "sb_publishable__mQwX03JiDDI4IJvzOXUEA_aGGrjVfy";
@@ -102,19 +102,22 @@ const fx = makeRng((Math.random() * 4294967296) >>> 0);
 // ============================================================ sound (synthesized with Web Audio)
 const Sound = {
   enabled: store.get("sound", true), ctx: null, buffers: {}, rumbleSrc: null, rumbleGain: null,
-  sfxVol: store.get("sfxVol", 0.8), musicOn: store.get("music", true), musicVol: store.get("musicVol", 0.6),
-  sfxGain: null, musicGain: null, musicBuf: null, musicSrc: null, musicLead: 0,
+  sfxVol: store.get("sfxVol", 0.8), musicOn: store.get("music", true), musicVol: store.get("musicVol", 0.7),
+  sfxGain: null, musicGain: null, tracks: {}, trackGain: {}, srcs: {}, level: {}, dangerSm: 0,
   init() {
     if (this.ctx) return;
     try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
     this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = this.sfxVol; this.sfxGain.connect(this.ctx.destination);
     this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = this.musicVol; this.musicGain.connect(this.ctx.destination);
-    // the theme: one 16-bar loop, decoded once and looped sample-exactly
-    fetch("music.mp3").then(r => r.arrayBuffer()).then(b => new Promise((ok, no) => this.ctx.decodeAudioData(b, ok, no))).then(buf => {
-      const d = buf.getChannelData(0); let i = 0;
-      while (i < d.length && Math.abs(d[i]) < 1e-3) i++;          // skip any encoder delay
-      this.musicLead = i / buf.sampleRate; this.musicBuf = buf; this.syncMusic();
-    }).catch(() => { });
+    // three variations of the theme: menu, climb, and danger (in sync with climb, faded in as the void nears)
+    for (const name in MUSIC) {
+      const g = this.ctx.createGain(); g.gain.value = 0; g.connect(this.musicGain); this.trackGain[name] = g; this.level[name] = 0;
+      fetch(`music_${name}.mp3`).then(r => r.arrayBuffer()).then(b => new Promise((ok, no) => this.ctx.decodeAudioData(b, ok, no))).then(buf => {
+        const d = buf.getChannelData(0); let i = 0;
+        while (i < d.length && Math.abs(d[i]) < 1e-3) i++;          // skip any encoder delay
+        this.tracks[name] = { buf, lead: i / buf.sampleRate }; this.syncMusic();
+      }).catch(() => { });
+    }
     const rate = this.ctx.sampleRate, TAU = Math.PI * 2;
     let seed = 9; const n = () => { seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1; };
     const sweep = (t, d, f0, f1) => Math.sin(TAU * (f0 * t + (f1 - f0) * t * t / (2 * d)));
@@ -140,14 +143,35 @@ const Sound = {
     s.buffer = this.buffers[name]; s.playbackRate.value = Math.max(0.5, Math.min(2, pitch));
     g.gain.value = vol; s.connect(g); g.connect(this.sfxGain); s.start();
   },
+  startTrack(name, when) {
+    const tr = this.tracks[name]; if (!tr) return;
+    if (this.srcs[name]) { try { this.srcs[name].stop(); } catch (e) { } }
+    const src = this.ctx.createBufferSource();
+    src.buffer = tr.buf; src.loop = true;
+    src.loopStart = tr.lead; src.loopEnd = Math.min(tr.buf.duration, tr.lead + MUSIC[name]);
+    src.connect(this.trackGain[name]); src.start(when, tr.lead); this.srcs[name] = src;
+  },
   syncMusic() {
     if (!this.ctx) return;
-    if (this.musicOn && this.musicBuf && !this.musicSrc) {
-      const src = this.ctx.createBufferSource(), lead = this.musicLead;
-      src.buffer = this.musicBuf; src.loop = true;
-      src.loopStart = lead; src.loopEnd = Math.min(this.musicBuf.duration, lead + MUSIC_LOOP);
-      src.connect(this.musicGain); src.start(0, lead); this.musicSrc = src;
-    } else if (!this.musicOn && this.musicSrc) { try { this.musicSrc.stop(); } catch (e) { } this.musicSrc = null; }
+    if (!this.musicOn) { for (const k in this.srcs) { try { this.srcs[k].stop(); } catch (e) { } } this.srcs = {}; return; }
+    if (this.tracks.menu && !this.srcs.menu) this.startTrack("menu", 0);
+    if (this.tracks.climb && this.tracks.danger && !this.srcs.climb) this.restartRun();
+  },
+  // climb and danger always start together so they stay in sync
+  restartRun() {
+    if (!this.ctx || !this.musicOn || !this.tracks.climb || !this.tracks.danger) return;
+    const when = this.ctx.currentTime + 0.05;
+    this.startTrack("climb", when); this.startTrack("danger", when);
+  },
+  // scene: "menu" | "run" | "pause" | "over"; danger 0..1
+  setScene(scene, danger) {
+    if (!this.ctx) return;
+    this.dangerSm += (danger - this.dangerSm) * 0.05;
+    const d = this.dangerSm, run = scene === "run" ? 1 : scene === "pause" ? 0.55 : scene === "over" ? 0.6 : 0;
+    const want = { menu: scene === "menu" ? 1 : 0, climb: run * (1 - 0.35 * (scene === "over" ? 0 : d)), danger: scene === "over" ? 0 : run * d };
+    for (const k in want) if (Math.abs(want[k] - this.level[k]) > 0.01) {
+      this.level[k] = want[k]; this.trackGain[k].gain.setTargetAtTime(want[k], this.ctx.currentTime, k === "danger" ? 0.25 : 0.4);
+    }
   },
   setEnabled(v) { this.enabled = v; store.set("sound", v); if (!v) this.rumble(0); },
   setSfxVol(v) { this.sfxVol = v; store.set("sfxVol", v); if (this.sfxGain) this.sfxGain.gain.value = v; },
@@ -675,6 +699,7 @@ function burst(px, py, c, n, speed) {
 function go(s) { st = s; stT = 0; if (s !== "PLAY") sling = null; if (s !== "MENU") optionsOpen = false; }
 
 function startRun() {
+  Sound.restartRun();   // every climb starts the music from bar 1
   store.set("diff", diff); store.set("ascent", ascent);
   maxAtStart = maxReached(diff);
   if (pendingGhost) { ghost = pendingGhost; pendingGhost = null; ghostOn = true; startM = 0; resetWorld(0, ghost.seed); }
@@ -719,6 +744,8 @@ function update(dt) {
   camY += (want - camY) * k;
   const wantX = Math.min(Math.max(0, x - W * 0.82), x - W * 0.18);
   camX += (wantX - camX) * k;
+  Sound.setScene(st === "PLAY" ? "run" : st === "PAUSE" ? "pause" : st === "OVER" ? "over" : "menu",
+    st === "PLAY" ? Math.max(0, Math.min(1, (70 - (voidY - y)) / 45)) : 0);
   for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
   particles = particles.filter(p => p.life > 0);
   for (const fl of floaters) { fl.y -= 8 * dt; fl.life -= dt; }

@@ -340,7 +340,7 @@ class GameView(context: Context) : View(context) {
     init {
         sound.enabled = prefs.getBoolean("sound", true)
         sound.sfxVol = prefs.getFloat("sfxVol", 0.8f)
-        sound.musicVol = prefs.getFloat("musicVol", 0.6f)
+        sound.musicVol = prefs.getFloat("musicVol", 0.7f)
         sound.musicOn = prefs.getBoolean("music", true)
         for (s in SKILLS) ranks[s.id] = prefs.getInt("sk_${s.id}", 0)
         menuGhost = loadGhost(diff)
@@ -1056,6 +1056,7 @@ class GameView(context: Context) : View(context) {
     }
 
     private fun startRun() {
+        sound.restartRun()   // every climb starts the music from bar 1
         prefs.edit().putInt("diff", diff).putBoolean("ascent", ascent).apply()
         maxAtStart = maxReached(diff)
         val pg = pendingGhost
@@ -1164,6 +1165,8 @@ class GameView(context: Context) : View(context) {
         camY += (want - camY) * k
         val wantX = 0f.coerceIn(x - W * 0.82f, x - W * 0.18f)
         camX += (wantX - camX) * k
+        val scene = when (st) { St.PLAY -> 1; St.PAUSE -> 2; St.OVER -> 3; else -> 0 }
+        sound.musicTick(dt, scene, if (st == St.PLAY) ((70f - (voidY - y)) / 45f).coerceIn(0f, 1f) else 0f)
         val pit = particles.iterator()
         while (pit.hasNext()) {
             val p = pit.next()
