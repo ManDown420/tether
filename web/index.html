@@ -29,8 +29,9 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "2.6-web";
+const VERSION = "2.7-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
+const TOP_N = 3;   // community board: each player's best 3 runs
 const MUSIC = { menu: 16 * 16 * 60 / 88 / 4, climb: 16 * 16 * 60 / 112 / 4, danger: 16 * 16 * 60 / 112 / 4 };   // loop lengths: 16 bars each
 const SLING_CD = 8, SLING_V = 230, SLING_PULL = 120, SLING_HOLD = 1.5, SLING_SLOW = 0.2;
 const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
@@ -319,8 +320,9 @@ function fetchBoard(force) {
   if (commRange < 2) q += "&created_at=gte." + encodeURIComponent(sinceFor(commRange));
   sb(q).then(rows => {
     if (comm.key !== k) return;
-    const seen = new Set(), list = [];
-    for (const r of rows || []) { if (!seen.has(r.nickname)) { seen.add(r.nickname); list.push(r); } }
+    // each player's top 3 runs make the board
+    const count = {}, list = [];
+    for (const r of rows || []) { const c = count[r.nickname] || 0; if (c < TOP_N) { count[r.nickname] = c + 1; list.push(r); } }
     comm.list = list; comm.loading = false;
   }).catch(e => { if (comm.key === k) { comm.error = String(e.message || e); comm.loading = false; } });
 }
@@ -330,9 +332,11 @@ function submitRun(s0, m0, dur, interactive) {
   // runs from a checkpoint count only what was climbed above it
   const s = s0 - startM, m = m0 - startM;
   if (s <= 0) return;
-  const pk = `postedBest_${ascent ? "a" : "c"}_${diff}`;
-  const prev = store.get(pk, 0);
-  if (s <= prev) { postMsg = `Community: your posted best is ${prev}`; postColor = MUTED; return; }
+  // post any run that makes this player's top 3 for the mode and difficulty
+  const tk = `postedTop_${ascent ? "a" : "c"}_${diff}`;
+  let top = store.get(tk, null);
+  if (!Array.isArray(top)) { const old = store.get(`postedBest_${ascent ? "a" : "c"}_${diff}`, 0); top = old > 0 ? [old] : []; }
+  if (top.length >= TOP_N && s <= Math.min(...top)) { postMsg = `Community: your top ${TOP_N} are ${top.join(", ")}`; postColor = MUTED; return; }
   if (!nickname) {
     if (!interactive) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Tap Post score to join the community board"; postColor = SHARD_C; return; }
     if (!askNick()) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED; return; }
@@ -343,7 +347,7 @@ function submitRun(s0, m0, dur, interactive) {
     p_nickname: nickname, p_mode: ascent ? "ascent" : "classic", p_difficulty: diff, p_platform: PLATFORM,
     p_score: s, p_meters: m, p_sparks: sparkCount, p_best_combo: bestCombo, p_duration_s: Math.max(0.1, t),
     p_seed: seed, p_version: VERSION, p_dev_tools: ascent && devUsed, p_ghost: ghostB64,
-  }).then(() => { store.set(pk, s); postMsg = startM > 0 ? `Posted ${s} (climb above ${startM} m) as ${nickname}` : `Posted to the community board as ${nickname}`; postColor = SHARD_C; comm.key = ""; })
+  }).then(() => { store.set(tk, [...top, s].sort((a, b) => b - a).slice(0, TOP_N)); postMsg = startM > 0 ? `Posted ${s} (climb above ${startM} m) as ${nickname}` : `Posted to the community board as ${nickname}`; postColor = SHARD_C; comm.key = ""; })
     .catch(e => { postMsg = "Couldn't post: " + (e.message || e); postColor = "rgb(255,150,150)"; });
 }
 function raceCommunity(row) {

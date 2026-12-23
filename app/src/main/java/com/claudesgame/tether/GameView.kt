@@ -483,12 +483,15 @@ class GameView(context: Context) : View(context) {
             if (err != null) { commError = err; return@request }
             try {
                 val arr = JSONArray(res ?: "[]")
-                val seen = HashSet<String>()
+                // each player's top 3 runs make the board
+                val count = HashMap<String, Int>()
                 val out = ArrayList<Row>()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val nick = o.getString("nickname")
-                    if (!seen.add(nick)) continue
+                    val c = count[nick] ?: 0
+                    if (c >= 3) continue
+                    count[nick] = c + 1
                     out.add(Row(o.getLong("id"), nick, o.getString("platform"), o.getInt("score"), o.getInt("meters"),
                         o.optBoolean("dev_tools"), o.getString("mode"), o.getInt("difficulty")))
                 }
@@ -506,9 +509,13 @@ class GameView(context: Context) : View(context) {
         val s = s0 - startM
         val m = m0 - startM
         if (s <= 0) return
-        val pk = "postedBest_${if (ascent) "a" else "c"}_$diff"
-        val prev = prefs.getInt(pk, 0)
-        if (s <= prev) { postMsg = "Community: your posted best is $prev"; postColor = MUTED; return }
+        // post any run that makes this player's top 3 for the mode and difficulty
+        val mk = if (ascent) "a" else "c"
+        val tk = "postedTop_${mk}_$diff"
+        val saved = prefs.getString(tk, null)
+        val top: List<Int> = if (saved != null) saved.split(",").mapNotNull { it.toIntOrNull() }
+            else prefs.getInt("postedBest_${mk}_$diff", 0).let { if (it > 0) listOf(it) else emptyList() }
+        if (top.size >= 3 && s <= top.min()) { postMsg = "Community: your top 3 are ${top.joinToString(", ")}"; postColor = MUTED; return }
         if (nickname.isEmpty()) {
             pendingPost = PendingPost(s0, m0, dur)
             if (interactive) askNick { submitRun(s0, m0, dur, true) }
@@ -525,7 +532,7 @@ class GameView(context: Context) : View(context) {
             .put("p_dev_tools", ascent && devUsed).put("p_ghost", ghostB64)
         Net.request("rpc/submit_score", body.toString()) { _, err ->
             if (err == null) {
-                prefs.edit().putInt(pk, s).apply()
+                prefs.edit().putString(tk, (top + s).sortedDescending().take(3).joinToString(",")).apply()
                 postMsg = if (startM > 0) "Posted $s (climb above $startM m) as $nickname" else "Posted to the community board as $nickname"
                 postColor = SHARD_C
                 commKey = ""
