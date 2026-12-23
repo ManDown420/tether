@@ -1818,12 +1818,16 @@ class GameView(context: Context) : View(context) {
 
     private fun drawOptions(c: Canvas) {
         buttons.clear()   // the overlay takes every tap
-        dim(c, 140)
+        dim(c, 205)
         val pad = 22 * dp
         val top = height * 0.28f
         val bot = top + 250 * dp
         val cx = width / 2f
-        panel(c, pad, top, width - pad, bot)
+        fill.color = Color.rgb(22, 17, 44)
+        c.drawRoundRect(pad, top, width - pad, bot, 24 * dp, 24 * dp, fill)
+        stroke.strokeWidth = 1.5f * dp
+        stroke.color = Color.argb(115, 255, 179, 71)
+        c.drawRoundRect(pad, top, width - pad, bot, 24 * dp, 24 * dp, stroke)
         label(c, "Options", cx, top + 42 * dp, 26f, WARM, bold = true)
         button(c, RectF(pad + 18 * dp, top + 66 * dp, width - pad - 18 * dp, top + 116 * dp),
             "Classic mode: ${if (ascent) "off" else "on"}", false, selected = !ascent, size = 16f) {
