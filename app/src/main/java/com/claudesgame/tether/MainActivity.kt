@@ -19,6 +19,11 @@ class MainActivity : Activity() {
         game.onHostPause()
     }
 
+    override fun onResume() {
+        super.onResume()
+        game.onHostResume()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (!game.onBack()) {

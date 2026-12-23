@@ -2,6 +2,7 @@ package com.claudesgame.tether
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.media.SoundPool
 import java.io.File
 import java.io.FileOutputStream
@@ -12,13 +13,38 @@ import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
 
-/** All sounds are synthesized in code at startup, so the app needs no audio files. */
-class Sound(context: Context) {
+/** Sound effects are synthesized in code at startup; the music theme is res/raw/music.ogg. */
+class Sound(private val context: Context) {
     var enabled = true
         set(v) {
             field = v
             if (!v) rumble(0f)
         }
+    var sfxVol = 0.8f
+    var musicOn = true
+        set(v) { field = v; syncMusic() }
+    var musicVol = 0.6f
+        set(v) { field = v; player?.setVolume(v, v) }
+    private var player: MediaPlayer? = null
+    private var hostPaused = false
+
+    private fun syncMusic() {
+        if (musicOn && !hostPaused) {
+            if (player == null) {
+                player = MediaPlayer.create(context, R.raw.music)?.apply {
+                    isLooping = true
+                    setVolume(musicVol, musicVol)
+                }
+            }
+            player?.let { if (!it.isPlaying) it.start() }
+        } else {
+            player?.let { if (it.isPlaying) it.pause() }
+        }
+    }
+
+    fun startMusic() = syncMusic()
+    fun hostPause() { hostPaused = true; syncMusic(); rumble(0f) }
+    fun hostResume() { hostPaused = false; syncMusic() }
 
     private val pool = SoundPool.Builder()
         .setMaxStreams(8)
@@ -72,7 +98,8 @@ class Sound(context: Context) {
     fun play(name: String, vol: Float = 1f, pitch: Float = 1f) {
         if (!enabled) return
         val id = ids[name] ?: return
-        pool.play(id, vol, vol, 1, 0, pitch.coerceIn(0.5f, 2f))
+        val v = vol * sfxVol
+        pool.play(id, v, v, 1, 0, pitch.coerceIn(0.5f, 2f))
     }
 
     /** Low hum that grows as the void gets close; 0 turns it off. */
@@ -83,7 +110,7 @@ class Sound(context: Context) {
                 val id = ids["rumble"] ?: return
                 rumbleStream = pool.play(id, 0f, 0f, 0, -1, 1f)
             }
-            if (rumbleStream != 0) pool.setVolume(rumbleStream, l, l)
+            if (rumbleStream != 0) pool.setVolume(rumbleStream, l * sfxVol, l * sfxVol)
         } else if (rumbleStream != 0) {
             pool.stop(rumbleStream)
             rumbleStream = 0
@@ -91,6 +118,8 @@ class Sound(context: Context) {
     }
 
     fun release() {
+        player?.release()
+        player = null
         pool.release()
     }
 }

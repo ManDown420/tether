@@ -339,6 +339,9 @@ class GameView(context: Context) : View(context) {
 
     init {
         sound.enabled = prefs.getBoolean("sound", true)
+        sound.sfxVol = prefs.getFloat("sfxVol", 0.8f)
+        sound.musicVol = prefs.getFloat("musicVol", 0.6f)
+        sound.musicOn = prefs.getBoolean("music", true)
         for (s in SKILLS) ranks[s.id] = prefs.getInt("sk_${s.id}", 0)
         menuGhost = loadGhost(diff)
         startM = 0
@@ -1102,7 +1105,10 @@ class GameView(context: Context) : View(context) {
             go(St.PAUSE)
         }
         sound.rumble(0f)
+        sound.hostPause()
     }
+
+    fun onHostResume() = sound.hostResume()
 
     fun onBack(): Boolean = when (st) {
         St.PLAY -> { holding = false; go(St.PAUSE); sound.rumble(0f); true }
@@ -1189,6 +1195,8 @@ class GameView(context: Context) : View(context) {
                         holding = true
                         touchX = e.x; touchY = e.y; downX = e.x
                     }
+                } else if (st == St.MENU && optionsOpen && sliders.firstOrNull { it.r.contains(e.x, e.y) }?.also { dragSlider = it } != null) {
+                    dragSlider?.set?.invoke(e.x)
                 } else if (stT > 0.25f) {
                     buttons.firstOrNull { it.r.contains(e.x, e.y) }?.let {
                         sound.play("click")
@@ -1221,12 +1229,16 @@ class GameView(context: Context) : View(context) {
             MotionEvent.ACTION_MOVE -> {
                 val i = e.findPointerIndex(primaryId)
                 if (i >= 0) { touchX = e.getX(i); touchY = e.getY(i) }
+                if (i >= 0) dragSlider?.set?.invoke(e.getX(i))
                 sling?.let { s ->
                     val j = e.findPointerIndex(s.id)
                     if (j >= 0) { s.px = e.getX(j); s.py = e.getY(j) }
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (st == St.PLAY) release()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                dragSlider = null
+                if (st == St.PLAY) release()
+            }
         }
         return true
     }
@@ -1729,12 +1741,6 @@ class GameView(context: Context) : View(context) {
             titleTapT = 0f
             if (titleTaps >= 5) { titleTaps = 0; go(St.DEV) }
         })
-        // sound toggle, top right
-        button(c, RectF(width - 16 * dp - 52 * dp, 20 * dp, width - 16 * dp, 60 * dp),
-            if (sound.enabled) "♪" else "✕", false, size = 18f) {
-            sound.enabled = !sound.enabled
-            prefs.edit().putBoolean("sound", sound.enabled).apply()
-        }
         // options (Classic mode lives here), top left
         button(c, RectF(16 * dp, 20 * dp, 108 * dp, 60 * dp), "Options", false, size = 14f) { optionsOpen = true }
         yy += 26 * dp
@@ -1816,26 +1822,62 @@ class GameView(context: Context) : View(context) {
         if (optionsOpen) drawOptions(c)
     }
 
+    private class Slider(val r: RectF, val set: (Float) -> Unit)
+    private val sliders = ArrayList<Slider>()
+    private var dragSlider: Slider? = null
+
+    private fun slider(c: Canvas, l: Float, t0: Float, w: Float, v: Float, on: Boolean, set: (Float) -> Unit) {
+        val h = 44 * dp
+        val cy = t0 + h / 2f
+        val inset = 12 * dp
+        val track = w - inset * 2
+        fill.color = Color.argb(46, 255, 255, 255)
+        c.drawRoundRect(l + inset, cy - 4 * dp, l + inset + track, cy + 4 * dp, 4 * dp, 4 * dp, fill)
+        fill.color = if (on) WARM else Color.argb(90, 255, 179, 71)
+        c.drawRoundRect(l + inset, cy - 4 * dp, l + inset + max(8 * dp, track * v), cy + 4 * dp, 4 * dp, 4 * dp, fill)
+        fill.color = if (on) Color.rgb(255, 236, 200) else Color.rgb(150, 140, 160)
+        c.drawCircle(l + inset + track * v, cy, 11 * dp, fill)
+        sliders.add(Slider(RectF(l, t0, l + w, t0 + h)) { x -> set(((x - l - inset) / track).coerceIn(0f, 1f)) })
+    }
+
     private fun drawOptions(c: Canvas) {
         buttons.clear()   // the overlay takes every tap
+        sliders.clear()
         dim(c, 205)
-        val pad = 22 * dp
-        val top = height * 0.28f
-        val bot = top + 250 * dp
+        val pad = 20 * dp
+        val ph = 450 * dp
+        val top = max(20 * dp, (height - ph) / 2f)
+        val bot = top + ph
         val cx = width / 2f
+        val lx = pad + 18 * dp
+        val inner = width - pad * 2 - 36 * dp
         fill.color = Color.rgb(22, 17, 44)
         c.drawRoundRect(pad, top, width - pad, bot, 24 * dp, 24 * dp, fill)
         stroke.strokeWidth = 1.5f * dp
         stroke.color = Color.argb(115, 255, 179, 71)
         c.drawRoundRect(pad, top, width - pad, bot, 24 * dp, 24 * dp, stroke)
         label(c, "Options", cx, top + 42 * dp, 26f, WARM, bold = true)
-        button(c, RectF(pad + 18 * dp, top + 66 * dp, width - pad - 18 * dp, top + 116 * dp),
-            "Classic mode: ${if (ascent) "off" else "on"}", false, selected = !ascent, size = 16f) {
+        var yy = top + 66 * dp
+        fun row(name: String, on: Boolean, toggle: () -> Unit, vol: Float, setVol: (Float) -> Unit) {
+            label(c, name, lx, yy + 27 * dp, 16f, INK, bold = true, align = Paint.Align.LEFT)
+            label(c, "${(vol * 100).toInt()}%", lx + inner - 102 * dp, yy + 27 * dp, 14f, MUTED, align = Paint.Align.RIGHT)
+            button(c, RectF(lx + inner - 88 * dp, yy, lx + inner, yy + 40 * dp), if (on) "On" else "Off", false, selected = on, size = 15f) { toggle() }
+            yy += 44 * dp
+            slider(c, lx - 12 * dp, yy, inner + 24 * dp, vol, on, setVol)
+            yy += 54 * dp
+        }
+        row("Sound effects", sound.enabled, {
+            sound.enabled = !sound.enabled; prefs.edit().putBoolean("sound", sound.enabled).apply()
+        }, sound.sfxVol) { v -> sound.sfxVol = v; prefs.edit().putFloat("sfxVol", v).apply() }
+        row("Music", sound.musicOn, {
+            sound.musicOn = !sound.musicOn; prefs.edit().putBoolean("music", sound.musicOn).apply()
+        }, sound.musicVol) { v -> sound.musicVol = v; prefs.edit().putFloat("musicVol", v).apply() }
+        button(c, RectF(lx, yy, lx + inner, yy + 48 * dp), "Classic mode: ${if (ascent) "off" else "on"}", false, selected = !ascent, size = 16f) {
             ascent = !ascent; prefs.edit().putBoolean("ascent", ascent).apply(); refreshMode()
         }
-        label(c, "The original rules: no skills, skill points", cx, top + 142 * dp, 13f, MUTED)
-        label(c, "or power-ups. Scores are kept separately.", cx, top + 160 * dp, 13f, MUTED)
-        button(c, RectF(pad + 18 * dp, bot - 66 * dp, width - pad - 18 * dp, bot - 18 * dp), "Done", true, size = 17f) {
+        label(c, "The original rules: no skills, skill points", cx, yy + 70 * dp, 13f, MUTED)
+        label(c, "or power-ups. Scores are kept separately.", cx, yy + 88 * dp, 13f, MUTED)
+        button(c, RectF(lx, bot - 64 * dp, lx + inner, bot - 16 * dp), "Done", true, size = 17f) {
             optionsOpen = false
         }
         // taps on the panel do nothing; taps outside it close the overlay (first match wins)

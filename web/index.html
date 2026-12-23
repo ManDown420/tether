@@ -29,8 +29,9 @@ const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R =
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
 const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "2.4-web";
+const VERSION = "2.5-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
+const MUSIC_LOOP = 16 * 16 * 60 / 112 / 4;   // 16 bars at 112 BPM
 const SLING_CD = 8, SLING_V = 230, SLING_PULL = 120, SLING_HOLD = 1.5, SLING_SLOW = 0.2;
 const SB_URL = "https://inwwycumadxxcfrblfgw.supabase.co";
 const SB_KEY = "sb_publishable__mQwX03JiDDI4IJvzOXUEA_aGGrjVfy";
@@ -101,9 +102,19 @@ const fx = makeRng((Math.random() * 4294967296) >>> 0);
 // ============================================================ sound (synthesized with Web Audio)
 const Sound = {
   enabled: store.get("sound", true), ctx: null, buffers: {}, rumbleSrc: null, rumbleGain: null,
+  sfxVol: store.get("sfxVol", 0.8), musicOn: store.get("music", true), musicVol: store.get("musicVol", 0.6),
+  sfxGain: null, musicGain: null, musicBuf: null, musicSrc: null, musicLead: 0,
   init() {
     if (this.ctx) return;
     try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; }
+    this.sfxGain = this.ctx.createGain(); this.sfxGain.gain.value = this.sfxVol; this.sfxGain.connect(this.ctx.destination);
+    this.musicGain = this.ctx.createGain(); this.musicGain.gain.value = this.musicVol; this.musicGain.connect(this.ctx.destination);
+    // the theme: one 16-bar loop, decoded once and looped sample-exactly
+    fetch("music.mp3").then(r => r.arrayBuffer()).then(b => new Promise((ok, no) => this.ctx.decodeAudioData(b, ok, no))).then(buf => {
+      const d = buf.getChannelData(0); let i = 0;
+      while (i < d.length && Math.abs(d[i]) < 1e-3) i++;          // skip any encoder delay
+      this.musicLead = i / buf.sampleRate; this.musicBuf = buf; this.syncMusic();
+    }).catch(() => { });
     const rate = this.ctx.sampleRate, TAU = Math.PI * 2;
     let seed = 9; const n = () => { seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1; };
     const sweep = (t, d, f0, f1) => Math.sin(TAU * (f0 * t + (f1 - f0) * t * t / (2 * d)));
@@ -127,15 +138,28 @@ const Sound = {
     if (!this.enabled || !this.ctx || !this.buffers[name]) return;
     const s = this.ctx.createBufferSource(), g = this.ctx.createGain();
     s.buffer = this.buffers[name]; s.playbackRate.value = Math.max(0.5, Math.min(2, pitch));
-    g.gain.value = vol; s.connect(g); g.connect(this.ctx.destination); s.start();
+    g.gain.value = vol; s.connect(g); g.connect(this.sfxGain); s.start();
   },
+  syncMusic() {
+    if (!this.ctx) return;
+    if (this.musicOn && this.musicBuf && !this.musicSrc) {
+      const src = this.ctx.createBufferSource(), lead = this.musicLead;
+      src.buffer = this.musicBuf; src.loop = true;
+      src.loopStart = lead; src.loopEnd = Math.min(this.musicBuf.duration, lead + MUSIC_LOOP);
+      src.connect(this.musicGain); src.start(0, lead); this.musicSrc = src;
+    } else if (!this.musicOn && this.musicSrc) { try { this.musicSrc.stop(); } catch (e) { } this.musicSrc = null; }
+  },
+  setEnabled(v) { this.enabled = v; store.set("sound", v); if (!v) this.rumble(0); },
+  setSfxVol(v) { this.sfxVol = v; store.set("sfxVol", v); if (this.sfxGain) this.sfxGain.gain.value = v; },
+  setMusicOn(v) { this.musicOn = v; store.set("music", v); this.syncMusic(); },
+  setMusicVol(v) { this.musicVol = v; store.set("musicVol", v); if (this.musicGain) this.musicGain.gain.value = v; },
   rumble(level) {
     const l = this.enabled ? Math.max(0, Math.min(1, level)) : 0;
     if (!this.ctx) return;
     if (l > 0.01) {
       if (!this.rumbleSrc) {
         this.rumbleSrc = this.ctx.createBufferSource(); this.rumbleSrc.buffer = this.buffers.rumble; this.rumbleSrc.loop = true;
-        this.rumbleGain = this.ctx.createGain(); this.rumbleSrc.connect(this.rumbleGain); this.rumbleGain.connect(this.ctx.destination);
+        this.rumbleGain = this.ctx.createGain(); this.rumbleSrc.connect(this.rumbleGain); this.rumbleGain.connect(this.sfxGain);
         this.rumbleSrc.start();
       }
       this.rumbleGain.gain.value = l;
@@ -719,6 +743,8 @@ cv.addEventListener("pointerdown", e => {
         if (sk("dash") > 0 && !att && dashCd <= 0 && t - lastDownT < 0.3) dash();
         lastDownT = t; holding = true; touchX = px; touchY = py; downX = px;
       }
+    } else if (st === "MENU" && optionsOpen && (dragSlider = sliders.find(q => px >= q.x && px <= q.x + q.w && py >= q.y && py <= q.y + q.h))) {
+      dragSlider.set(px);
     } else if (stT > 0.25) {
       const b = hit(px, py);
       if (b) { Sound.play("click"); buzz(5); b.action(); }
@@ -731,9 +757,11 @@ cv.addEventListener("pointerdown", e => {
 cv.addEventListener("pointermove", e => {
   if (e.pointerId === primaryId) { touchX = e.clientX; touchY = e.clientY; }
   if (sling && e.pointerId === sling.id) { sling.px = e.clientX; sling.py = e.clientY; }
+  if (dragSlider && e.pointerId === primaryId) dragSlider.set(e.clientX);
 }, { passive: true });
 function pointerEnd(e) {
   activePointers.delete(e.pointerId);
+  if (e.pointerId === primaryId) dragSlider = null;
   if (st !== "PLAY") return;
   if (e.pointerId === primaryId) { if (sling) cancelSling(false); release(); primaryId = -1; }
   else if (sling && e.pointerId === sling.id) fireSling();
@@ -741,7 +769,10 @@ function pointerEnd(e) {
 cv.addEventListener("pointerup", pointerEnd);
 cv.addEventListener("pointercancel", pointerEnd);
 cv.addEventListener("contextmenu", e => e.preventDefault());
-document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pause();
+  if (Sound.ctx) { if (document.hidden) Sound.ctx.suspend(); else Sound.ctx.resume(); }
+});
 window.addEventListener("keydown", e => {
   if (e.key === "Escape" || e.key === "p") {
     if (st === "PLAY") pause(); else if (st === "PAUSE") go("PLAY");
@@ -1005,7 +1036,6 @@ function drawMenu() {
     titleTaps++; titleTapT = 0;
     if (titleTaps >= 5) { titleTaps = 0; go("DEV"); }
   } });
-  button(Wpx - 16 - 52, 20, 52, 40, Sound.enabled ? "♪" : "✕", { size: 18 }, () => { Sound.enabled = !Sound.enabled; store.set("sound", Sound.enabled); if (!Sound.enabled) Sound.rumble(0); });
   button(16, 20, 92, 40, "Options", { size: 14 }, () => { optionsOpen = true; });
   yy += 26; label("a one-thumb climb", cx, yy, 14, MUTED);
   yy += 22; label(ascent ? "Ascent · skills, skill points and power-ups" : "Classic mode · pure skill, the original rules", cx, yy, 13, ascent ? SHARD_C : WARM);
@@ -1037,20 +1067,37 @@ function drawMenu() {
   if (optionsOpen) drawOptions();
 }
 
+let sliders = [], dragSlider = null;
+function slider(px, py, w, v, on, set) {
+  const h = 44, cy = py + h / 2, kx = px + 12 + (w - 24) * v;
+  rrect(px + 12, cy - 4, w - 24, 8, 4); ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill();
+  rrect(px + 12, cy - 4, Math.max(8, (w - 24) * v), 8, 4); ctx.fillStyle = on ? WARM : "rgba(255,179,71,0.35)"; ctx.fill();
+  ctx.fillStyle = on ? "rgb(255,236,200)" : "rgb(150,140,160)"; circle(kx, cy, 11);
+  sliders.push({ x: px, y: py, w, h, set: qx => set(Math.max(0, Math.min(1, (qx - px - 12) / (w - 24)))) });
+}
 function drawOptions() {
-  buttons.length = 0;   // the overlay takes every tap
+  buttons.length = 0; sliders = [];   // the overlay takes every tap
   buttons.push({ x: 0, y: 0, w: Wpx, h: Hpx, action: () => { optionsOpen = false; } });
   dim(0.8);
-  const pad = 22, top = Hpx * 0.28, bot = top + 250;
-  rrect(pad, top, Wpx - pad * 2, bot - top, 24); ctx.fillStyle = "rgb(22,17,44)"; ctx.fill();
+  const pad = 20, ph = 450, top = Math.max(20, (Hpx - ph) / 2), bot = top + ph, inner = Wpx - pad * 2 - 36, lx = pad + 18;
+  rrect(pad, top, Wpx - pad * 2, ph, 24); ctx.fillStyle = "rgb(22,17,44)"; ctx.fill();
   ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,179,71,0.45)"; ctx.stroke();
-  buttons.push({ x: pad, y: top, w: Wpx - pad * 2, h: bot - top, action: () => {} });
+  buttons.push({ x: pad, y: top, w: Wpx - pad * 2, h: ph, action: () => {} });
   const cx = Wpx / 2;
   label("Options", cx, top + 42, 26, WARM, true);
-  button(pad + 18, top + 66, Wpx - pad * 2 - 36, 50, `Classic mode: ${ascent ? "off" : "on"}`, { selected: !ascent, size: 16 }, () => { ascent = !ascent; store.set("ascent", ascent); refreshMode(); });
-  label("The original rules: no skills, skill points", cx, top + 142, 13, MUTED);
-  label("or power-ups. Scores are kept separately.", cx, top + 160, 13, MUTED);
-  button(pad + 18, bot - 66, Wpx - pad * 2 - 36, 48, "Done", { primary: true, size: 17 }, () => { optionsOpen = false; });
+  let yy = top + 66;
+  const row = (name, on, toggle, vol, setVol) => {
+    label(name, lx, yy + 27, 16, INK, true, "left");
+    label(`${Math.round(vol * 100)}%`, lx + inner - 102, yy + 27, 14, MUTED, false, "right");
+    button(lx + inner - 88, yy, 88, 40, on ? "On" : "Off", { selected: on, size: 15 }, toggle);
+    yy += 44; slider(lx - 12, yy, inner + 24, vol, on, setVol); yy += 54;
+  };
+  row("Sound effects", Sound.enabled, () => Sound.setEnabled(!Sound.enabled), Sound.sfxVol, v => Sound.setSfxVol(v));
+  row("Music", Sound.musicOn, () => { Sound.unlock(); Sound.setMusicOn(!Sound.musicOn); }, Sound.musicVol, v => Sound.setMusicVol(v));
+  button(lx, yy, inner, 48, `Classic mode: ${ascent ? "off" : "on"}`, { selected: !ascent, size: 16 }, () => { ascent = !ascent; store.set("ascent", ascent); refreshMode(); });
+  label("The original rules: no skills, skill points", cx, yy + 70, 13, MUTED);
+  label("or power-ups. Scores are kept separately.", cx, yy + 88, 13, MUTED);
+  button(lx, bot - 64, inner, 48, "Done", { primary: true, size: 17 }, () => { optionsOpen = false; });
 }
 
 function drawSkills() {
