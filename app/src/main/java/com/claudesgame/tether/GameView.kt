@@ -174,7 +174,12 @@ class GameView(context: Context) : View(context) {
 
     private var st = St.MENU
     private var stT = 0f
-    private var ascent = prefs.getBoolean("ascent", false)
+    // Ascent is the main mode; Classic lives in Options. Everyone is moved to Ascent once.
+    private var ascent = run {
+        if (!prefs.getBoolean("ascentMain", false)) prefs.edit().putBoolean("ascent", true).putBoolean("ascentMain", true).apply()
+        prefs.getBoolean("ascent", true)
+    }
+    private var optionsOpen = false
     private var diff = prefs.getInt("diff", 1).coerceIn(0, 2)
     private var startM = 0
     private var heightOpen = false
@@ -1044,6 +1049,7 @@ class GameView(context: Context) : View(context) {
         st = s
         stT = 0f
         if (s != St.PLAY) sling = null
+        if (s != St.MENU) optionsOpen = false
     }
 
     private fun startRun() {
@@ -1102,7 +1108,7 @@ class GameView(context: Context) : View(context) {
         St.PLAY -> { holding = false; go(St.PAUSE); sound.rumble(0f); true }
         St.PAUSE -> { go(St.PLAY); true }
         St.SCORES, St.OVER, St.SKILLS, St.DEV -> { toMenu(); true }
-        St.MENU -> false
+        St.MENU -> if (optionsOpen) { optionsOpen = false; true } else false
     }
 
     fun releaseSound() = sound.release()
@@ -1729,20 +1735,15 @@ class GameView(context: Context) : View(context) {
             sound.enabled = !sound.enabled
             prefs.edit().putBoolean("sound", sound.enabled).apply()
         }
+        // options (Classic mode lives here), top left
+        button(c, RectF(16 * dp, 20 * dp, 108 * dp, 60 * dp), "Options", false, size = 14f) { optionsOpen = true }
         yy += 26 * dp
         label(c, "a one-thumb climb", cx, yy, 14f, MUTED)
-
-        // mode
-        yy += 18 * dp
+        yy += 22 * dp
+        label(c, if (ascent) "Ascent · skills, skill points and power-ups" else "Classic mode · pure skill, the original rules",
+            cx, yy, 13f, if (ascent) SHARD_C else WARM)
         val half = (bw - 10 * dp) / 2f
-        button(c, RectF(pad, yy, pad + half, yy + 46 * dp), "Classic", false, selected = !ascent, size = 16f) {
-            ascent = false; prefs.edit().putBoolean("ascent", false).apply(); refreshMode()
-        }
-        button(c, RectF(width - pad - half, yy, width - pad, yy + 46 * dp), "Ascent", false, selected = ascent, size = 16f) {
-            ascent = true; prefs.edit().putBoolean("ascent", true).apply(); refreshMode()
-        }
-        yy += 46 * dp + 18 * dp
-        label(c, if (ascent) "Skills, skill points and power-ups" else "Pure skill: the original rules", cx, yy, 13f, MUTED)
+        yy += 2 * dp
 
         // difficulty
         yy += 14 * dp
@@ -1812,6 +1813,30 @@ class GameView(context: Context) : View(context) {
         }
         label(c, "best ${bestScore(diff)} · ${if (ascent) "Ascent" else "Classic"} ${DIFFS[diff].name} · v$version",
             cx, height - 20 * dp, 12f, MUTED)
+        if (optionsOpen) drawOptions(c)
+    }
+
+    private fun drawOptions(c: Canvas) {
+        buttons.clear()   // the overlay takes every tap
+        dim(c, 140)
+        val pad = 22 * dp
+        val top = height * 0.28f
+        val bot = top + 250 * dp
+        val cx = width / 2f
+        panel(c, pad, top, width - pad, bot)
+        label(c, "Options", cx, top + 42 * dp, 26f, WARM, bold = true)
+        button(c, RectF(pad + 18 * dp, top + 66 * dp, width - pad - 18 * dp, top + 116 * dp),
+            "Classic mode: ${if (ascent) "off" else "on"}", false, selected = !ascent, size = 16f) {
+            ascent = !ascent; prefs.edit().putBoolean("ascent", ascent).apply(); refreshMode()
+        }
+        label(c, "The original rules: no skills, skill points", cx, top + 142 * dp, 13f, MUTED)
+        label(c, "or power-ups. Scores are kept separately.", cx, top + 160 * dp, 13f, MUTED)
+        button(c, RectF(pad + 18 * dp, bot - 66 * dp, width - pad - 18 * dp, bot - 18 * dp), "Done", true, size = 17f) {
+            optionsOpen = false
+        }
+        // taps on the panel do nothing; taps outside it close the overlay (first match wins)
+        buttons.add(Btn(RectF(pad, top, width - pad, bot)) {})
+        buttons.add(Btn(RectF(0f, 0f, width.toFloat(), height.toFloat())) { optionsOpen = false })
     }
 
     private fun drawSkills(c: Canvas) {
