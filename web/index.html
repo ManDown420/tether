@@ -42,7 +42,7 @@ const zoneAt = mm => { let i = 0; while (i < ZONES.length - 1 && mm >= ZONES[i +
 const STRIKE_RATE = [0, 0, 1, 1.15, 1.45, 1.7];   // lightning frequency per zone
 const STRIKE_WARN = 1.3;                           // seconds of warning before a strike
 const FADE_P = 3.6;                                // fading anchor cycle: ~2.6 s visible, 1 s gone
-const VERSION = "3.1-web";
+const VERSION = "3.2-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
 const TOP_N = 3;   // community board: each player's best 3 runs
 const MUSIC = { menu: 16 * 16 * 60 / 88 / 4, climb: 16 * 16 * 60 / 112 / 4, danger: 16 * 16 * 60 / 112 / 4 };   // loop lengths: 16 bars each
@@ -1037,11 +1037,11 @@ function spawnDecor(m) {
 }
 function updateDecor(dt) {
   const m = -camY / UPM;
-  // they live in the sky, not on the screen: as you climb they drift down past you, like the stars
+  // locked to their altitude: they move exactly with the world as you climb, no parallax
   const dy = (camY - lastDecorCam) * sc, dx = (camX - lastDecorCamX) * sc;
   lastDecorCam = camY; lastDecorCamX = camX;
   const jump = Math.abs(dy) > Hpx * 0.5;   // a respawn or new run: don't fling everything away
-  for (const d of decor) { d.x += d.vx * dt - (jump ? 0 : dx * d.depth); d.y += d.vy * dt - (jump ? 0 : dy * d.depth); d.rot += d.vr * dt; d.ph += dt; }
+  for (const d of decor) { d.x += d.vx * dt - (jump ? 0 : dx); d.y += d.vy * dt - (jump ? 0 : dy); d.rot += d.vr * dt; d.ph += dt; }
   decor = decor.filter(d => d.x > -200 && d.x < Wpx + 200 && d.y > -Hpx * 0.4 && d.y < Hpx + 150);
   if ((decorT -= dt) <= 0) { decorT = 5 + Math.random() * 7; if (decor.length < 4) spawnDecor(m); }
 }
