@@ -56,6 +56,7 @@ class GameView(context: Context) : View(context) {
 
     private class Anchor(val bx: Float, val y: Float, val kind: AK, val amp: Float, val spd: Float, val ph: Float) {
         var broken = false
+        var extra = false
         fun x(t: Float) = if (kind == AK.MOVER) bx + sin(t * spd + ph) * amp else bx
     }
 
@@ -102,6 +103,7 @@ class GameView(context: Context) : View(context) {
         const val DASH_COOLDOWN = 6f
         // slingshot keystone: slow time, pull back with a second finger, release to launch
         const val SLING_CD = 8f
+        const val MIN_SEP = 12f   // minimum gap between anchors
         const val SLING_V = 230f
         const val SLING_PULL = 120f   // dp of pull for full power
         const val SLING_HOLD = 1.5f
@@ -123,7 +125,7 @@ class GameView(context: Context) : View(context) {
 
         private val DIFFS = arrayOf(
             Diff("Easy", 0.7f, 0.9f, 0.5f),
-            Diff("Normal", 1f, 1f, 1f),
+            Diff("Normal", 1.1f, 1f, 1.1f),
             Diff("Hard", 1.3f, 1.1f, 1.6f),
         )
 
@@ -664,6 +666,18 @@ class GameView(context: Context) : View(context) {
 
     private fun f(a: Float, b: Float) = a + rnd.nextFloat() * (b - a)
 
+    // anchors never overlap: keep MIN_SEP between them, counting how far movers sway
+    private fun swayOf(a: Anchor) = if (a.kind == AK.MOVER) a.amp else 0f
+    private fun tooClose(a: Anchor, c: Anchor): Boolean {
+        val dy = abs(a.y - c.y)
+        if (dy >= MIN_SEP) return false
+        return hypot(max(0f, abs(a.bx - c.bx) - swayOf(a) - swayOf(c)), dy) < MIN_SEP
+    }
+    private fun crowded(c: Anchor): Boolean {
+        for (i in anchors.size - 1 downTo max(0, anchors.size - 10)) if (tooClose(anchors[i], c)) return true
+        return false
+    }
+
     private fun generate() {
         val d = DIFFS[diff]
         while (genY > camY - 400f) {
@@ -674,9 +688,18 @@ class GameView(context: Context) : View(context) {
             val py = genY
             genX = (genX + f(-dxm, dxm)).coerceIn(10f, 90f)
             genY -= gap
-            anchors.add(Anchor(genX, genY, pickKind(h), f(8f, 16f), f(0.8f, 1.6f), f(0f, 6.28f)))
+            // the main path anchor always goes in: drop any optional anchor in its way, and stop it swaying into a neighbour
+            var m = Anchor(genX, genY, pickKind(h), f(8f, 16f), f(0.8f, 1.6f), f(0f, 6.28f))
+            val n0 = anchors.size
+            for (i in n0 - 1 downTo max(0, n0 - 10)) if (anchors[i].extra && tooClose(anchors[i], m)) anchors.removeAt(i)
+            if (m.kind == AK.MOVER && crowded(m)) m = Anchor(m.bx, m.y, AK.NORMAL, m.amp, m.spd, m.ph)
+            anchors.add(m)
+            // an optional side anchor: up to 4 tries to find a clear spot, otherwise skip it
             if (rnd.nextFloat() < 0.35f) {
-                anchors.add(Anchor(f(10f, 90f), genY + f(-8f, 8f), pickKind(h), f(8f, 16f), f(0.8f, 1.6f), f(0f, 6.28f)))
+                for (k in 0 until 4) {
+                    val e = Anchor(f(10f, 90f), genY + f(-8f, 8f), pickKind(h), f(8f, 16f), f(0.8f, 1.6f), f(0f, 6.28f))
+                    if (!crowded(e)) { e.extra = true; anchors.add(e); break }
+                }
             }
             if (rnd.nextFloat() < 0.6f) {
                 if (rnd.nextBoolean()) {
@@ -1173,7 +1196,7 @@ class GameView(context: Context) : View(context) {
         val wantX = 0f.coerceIn(x - W * 0.82f, x - W * 0.18f)
         camX += (wantX - camX) * k
         val scene = when (st) { St.PLAY -> 1; St.PAUSE -> 2; St.OVER -> 3; else -> 0 }
-        sound.musicTick(dt, scene, if (st == St.PLAY) ((70f - (voidY - y)) / 45f).coerceIn(0f, 1f) else 0f)
+        sound.musicTick(dt, scene, if (st == St.PLAY) ((140f - (voidY - y)) / 90f).coerceIn(0f, 1f) else 0f)
         val pit = particles.iterator()
         while (pit.hasNext()) {
             val p = pit.next()

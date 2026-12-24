@@ -11,8 +11,8 @@ android {
         applicationId = "com.claudesgame.tether"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.8"
+        versionCode = 20
+        versionName = "2.9"
     }
     // One fixed key for every build, so a new version installs over the old one.
     signingConfigs {
