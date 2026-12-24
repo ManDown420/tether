@@ -28,8 +28,21 @@ const W = 100, G = 120, RANGE = 40, REEL = 10, LMIN = 10, LMAX = 46, ROPE_SPEED 
 const PUMP = 40, VMAX = 260, ZIP_K = 18, ZIP_TIME = 0.7, STEP = 1 / 240, ORB_R = 2.6, FRAGILE_TIME = 1.1;
 const TRAIL = 40, UPM = 5, COMBO_WINDOW = 1.3, GHOST_DT = 1 / 30, DASH_COOLDOWN = 6;
 const SPARK = 0, SHARD = 1, PU_COMET = 10, PU_MAGNET = 11, PU_BUBBLE = 12, PU_SLOW = 13;
-const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3;
-const VERSION = "2.9-web";
+const NORMAL = 0, MOVER = 1, FRAGILE = 2, BOOST = 3, FADER = 4;
+// altitude zones: every 500 m has its own sky and its own twist
+const ZONES = [
+  { m: 0, name: "Dusk Valley", hint: "" },
+  { m: 500, name: "Cloud Sea", hint: "Violet anchors fade out: grab them while they glow" },
+  { m: 1000, name: "Storm Front", hint: "Lightning marks an anchor, then breaks it" },
+  { m: 1500, name: "Aurora Heights", hint: "Storms and fading anchors, together" },
+  { m: 2000, name: "Edge of Space", hint: "Thin air, fierce lightning" },
+  { m: 2500, name: "Deep Space", hint: "Nothing left but you and the void" },
+];
+const zoneAt = mm => { let i = 0; while (i < ZONES.length - 1 && mm >= ZONES[i + 1].m) i++; return i; };
+const STRIKE_RATE = [0, 0, 1, 1.15, 1.45, 1.7];   // lightning frequency per zone
+const STRIKE_WARN = 1.3;                           // seconds of warning before a strike
+const FADE_P = 3.6;                                // fading anchor cycle: ~2.6 s visible, 1 s gone
+const VERSION = "3.0-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
 const TOP_N = 3;   // community board: each player's best 3 runs
 const MUSIC = { menu: 16 * 16 * 60 / 88 / 4, climb: 16 * 16 * 60 / 112 / 4, danger: 16 * 16 * 60 / 112 / 4 };   // loop lengths: 16 bars each
@@ -68,12 +81,14 @@ const SKILLS = [
 ].map(([id, branch, name, desc, max, keystone, after]) => ({ id, branch, name, desc, max, keystone: !!keystone, after }));
 const PU_NAMES = { [PU_COMET]: "Comet", [PU_MAGNET]: "Magnet", [PU_BUBBLE]: "Bubble", [PU_SLOW]: "Slow-mo" };
 const PU_RGB = { [PU_COMET]: [255, 120, 80], [PU_MAGNET]: [255, 220, 90], [PU_BUBBLE]: [140, 220, 255], [PU_SLOW]: [190, 150, 255] };
-const SKY_M = [0, 200, 450, 800];
+// one sky per zone (top, middle, bottom)
 const SKY = [
-  [[24, 28, 70], [90, 50, 110], [210, 110, 90]],
-  [[8, 22, 40], [22, 26, 60], [40, 20, 62]],
-  [[4, 16, 26], [10, 30, 40], [20, 18, 48]],
-  [[2, 2, 8], [12, 6, 26], [26, 8, 40]],
+  [[24, 28, 70], [90, 50, 110], [210, 110, 90]],     // Dusk Valley
+  [[44, 78, 140], [112, 128, 190], [226, 176, 168]], // Cloud Sea
+  [[18, 20, 32], [40, 40, 60], [66, 58, 78]],        // Storm Front
+  [[4, 18, 30], [10, 34, 48], [22, 26, 58]],         // Aurora Heights
+  [[4, 6, 20], [14, 12, 40], [44, 22, 72]],          // Edge of Space
+  [[2, 2, 8], [12, 6, 26], [26, 8, 40]],             // Deep Space
 ];
 
 // ============================================================ storage
@@ -226,6 +241,7 @@ let t = 0, acc = 0, lastMs = 0, voidY = 120, best = 0;
 let sparkCount = 0, sparkPts = 0, bonusPts = 0, combo = 0, bestCombo = 0, lastRelease = -10, airborne = false;
 let nextMilestone = 100, maxAtStart = 0, spRun = 0, lastRank = 0, newBest = false;
 let sling = null, slingCd = 0;
+let strike = null, strikeT = 3, bolt = null, flashA = 0, zoneSeen = 0, banner = null, decor = [], decorT = 4, lastDecorCam = 0;
 let windLeft = false, shield = false, dashCd = 0, cometT = 0, magnetT = 0, slowT = 0;
 
 let range = RANGE, ropeSpeed = ROPE_SPEED, dragGain = DRAG_GAIN, zipK = ZIP_K, lmax = LMAX, pump = PUMP;
@@ -409,8 +425,9 @@ function resetWorld(fromM, worldSeed) {
   sparkCount = 0; sparkPts = 0; bonusPts = 0; combo = 0; bestCombo = 0; spRun = 0;
   lastRelease = -10; airborne = false;
   nextMilestone = Math.floor(fromM / 100) * 100 + 100;
+  strike = null; strikeT = 3; bolt = null; flashA = 0; zoneSeen = zoneAt(fromM); banner = null; decor = []; decorT = 3;
   sling = null; slingCd = 0; windLeft = sk("wind") > 0; shield = false; dashCd = 0; cometT = 0; magnetT = 0; slowT = 0;
-  camY = y0 - 110; camX = 0; trailN = 0;
+  camY = y0 - 110; camX = 0; trailN = 0; lastDecorCam = camY;
   generate();
 }
 
@@ -425,7 +442,9 @@ function pickKind(h) {
   const hm = DIFFS[diff].hazardMul, r = rnd.nextFloat();
   if (h > 400 && r < 0.08) return BOOST;
   if (h > 300 && r < 0.08 + Math.min(0.2, h / 4000) * hm) return MOVER;
-  if (h > 600 && r < 0.16 + Math.min(0.35, h / 3000) * hm) return FRAGILE;
+  const fragTh = 0.16 + Math.min(0.35, h / 3000) * hm;
+  if (h > 600 && r < fragTh) return FRAGILE;
+  if (h > 500 && r >= fragTh && r < fragTh + Math.min(0.18, (h - 500) / 3000) * hm) return FADER;
   return NORMAL;
 }
 
@@ -486,10 +505,14 @@ function generate() {
   pickups = pickups.filter(p => !(p.y > voidY + 60));
 }
 
+// fading anchors: 0..1 through the cycle; gone for the last 28%
+const fadeU = a => ((t / FADE_P + a.ph / 6.2832) % 1 + 1) % 1;
+const faded = a => a.kind === FADER && fadeU(a) >= 0.72;
+
 function target(exclude) {
   let pick = null, bs = Infinity;
   for (const a of anchors) {
-    if (a.broken || a === exclude || (a === lastAnchor && t < lastAnchorUntil)) continue;
+    if (a.broken || faded(a) || a === exclude || (a === lastAnchor && t < lastAnchorUntil)) continue;
     const d = Math.hypot(ax(a) - x, a.y - y);
     if (d < range && a.y < y + 5) {
       const s = d + 0.6 * (a.y - y);
@@ -557,7 +580,12 @@ function step(dt, demo) {
       vx += tx * pump * dt; vy += ty * pump * dt;
     }
     if (!demo && attT > 3) combo = 0;
-    if (!demo && a.kind === FRAGILE && attT > FRAGILE_TIME) {
+    if (!demo && faded(a)) {
+      att = null;
+      if (!att2) { airborne = true; lastRelease = t; }
+      burst(axv, a.y, [200, 150, 255], 12, 14);
+      Sound.play("release", 0.7, 0.8); buzz(15);
+    } else if (!demo && a.kind === FRAGILE && attT > FRAGILE_TIME) {
       a.broken = true; att = null;
       if (!att2) { airborne = true; lastRelease = t; }
       burst(axv, a.y, [255, 140, 90], 18, 18);
@@ -590,6 +618,10 @@ function step(dt, demo) {
 
   recT += dt;
   while (recT >= GHOST_DT) { recT -= GHOST_DT; record(); }
+  const zNow = zoneAt(meters());
+  if (zNow > zoneSeen) { zoneSeen = zNow; banner = { z: zNow, life: 4 }; Sound.play("milestone", 0.9, 0.75); buzz(20); }
+  if (banner && (banner.life -= dt) <= 0) banner = null;
+  updateLightning(dt);
   if (meters() >= nextMilestone) {
     Sound.play("milestone", 0.7);
     if (ascent && nextMilestone > maxAtStart) {
@@ -674,6 +706,33 @@ function fireSling() {
 function cancelSling(timedOut) {
   sling = null;
   if (timedOut) { slingCd = SLING_CD * 0.5; floater("Slingshot slipped", MUTED); }
+}
+
+// lightning (Storm Front and above): mark a nearby anchor, then break it
+function updateLightning(dt) {
+  if (bolt && (bolt.life -= dt) <= 0) bolt = null;
+  flashA = Math.max(0, flashA - dt * 2.2);
+  const z = zoneAt(-y / UPM), rate = STRIKE_RATE[z];
+  if (strike) {
+    if (strike.a.broken || !anchors.includes(strike.a)) { strike = null; return; }
+    strike.t += dt;
+    if (strike.t >= STRIKE_WARN) {
+      const a = strike.a, axv = ax(a);
+      a.broken = true; strike = null;
+      if (att === a) { att = null; if (!att2) { airborne = true; lastRelease = t; } }
+      bolt = { x: axv, y: a.y, top: camY - 10, life: 0.32, seed: Math.random() * 1000 };
+      flashA = 0.45; shake = Math.max(shake, 2);
+      burst(axv, a.y, [255, 250, 200], 26, 30);
+      Sound.play("snap", 1, 0.5); buzz(40);
+    }
+    return;
+  }
+  if (!rate) return;
+  strikeT -= dt;
+  if (strikeT > 0) return;
+  const viewH = Hpx / sc, cands = anchors.filter(a => !a.broken && !faded(a) && a.y > camY && a.y < camY + viewH && a.y < y + 8 && Math.hypot(ax(a) - x, a.y - y) < 75);
+  strikeT = (4.5 + Math.random() * 3.5) / rate;
+  if (cands.length) strike = { a: cands[Math.floor(Math.random() * cands.length)], t: 0 };
 }
 
 function release() {
@@ -768,6 +827,7 @@ function update(dt) {
   camY += (want - camY) * k;
   const wantX = Math.min(Math.max(0, x - W * 0.82), x - W * 0.18);
   camX += (wantX - camX) * k;
+  updateDecor(dt);
   Sound.setScene(st === "PLAY" ? "run" : st === "PAUSE" ? "pause" : st === "OVER" ? "over" : "menu",
     st === "PLAY" ? Math.max(0, Math.min(1, (140 - (voidY - y)) / 90)) : 0);
   for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
@@ -874,14 +934,46 @@ function line(x1, y1, x2, y2) { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(
 function circle(cx, cy, r, fill = true) { ctx.beginPath(); ctx.arc(cx, cy, Math.max(0, r), 0, Math.PI * 2); fill ? ctx.fill() : ctx.stroke(); }
 
 // ============================================================ sky and world
+const band = (a0, a1, b0, b1, v) => smooth(a0, a1, v) * (1 - smooth(b0, b1, v));
+// puffy clouds for the Cloud Sea (fixed layout, scrolled with parallax)
+const CLOUDS = Array.from({ length: 14 }, (_, i) => ({ x: (i * 0.37) % 1, y: (i * 0.61) % 1, r: 0.06 + ((i * 7) % 5) * 0.018, d: i % 2 ? 0.08 : 0.16 }));
+const RAIN = Array.from({ length: 90 }, (_, i) => [(i * 0.618) % 1, (i * 0.377) % 1, 0.6 + ((i * 13) % 7) / 10]);
 function drawSky() {
   const m = -camY / UPM;
-  let i = 0; while (i < SKY_M.length - 2 && m > SKY_M[i + 1]) i++;
-  const u = Math.max(0, Math.min(1, (m - SKY_M[i]) / (SKY_M[i + 1] - SKY_M[i])));
+  // hold each zone's sky, blending over the last ~80 m before the next zone
+  const zl = zoneAt(m - 20), zn = Math.min(zl + 1, SKY.length - 1);
+  const u = zl === zn ? 0 : smooth(ZONES[zn].m - 60, ZONES[zn].m + 20, m);
   const g = ctx.createLinearGradient(0, 0, 0, Hpx);
-  [0, 0.5, 1].forEach((p, k) => { const c = mix(SKY[i][k], SKY[i + 1][k], u); g.addColorStop(p, rgba(c[0], c[1], c[2], 1)); });
+  [0, 0.5, 1].forEach((p, k) => { const c = mix(SKY[zl][k], SKY[zn][k], u); g.addColorStop(p, rgba(c[0], c[1], c[2], 1)); });
   ctx.fillStyle = g; ctx.fillRect(0, 0, Wpx, Hpx);
-  const aur = smooth(330, 470, m) * (1 - smooth(750, 950, m));
+
+  const cloud = band(430, 520, 960, 1060, m), storm = band(940, 1030, 1460, 1560, m);
+  const aur = band(1430, 1540, 1940, 2080, m), limb = band(1930, 2040, 2440, 2600, m), neb = smooth(2350, 2650, m);
+
+  // stars: hidden behind clouds and storm, brightest in space
+  const boost = (0.35 + 0.65 * smooth(1400, 2100, m)) * (1 - 0.9 * cloud) * (1 - 0.9 * storm);
+  if (boost > 0.02) for (let k = 0; k < 200; k++) {
+    const st2 = stars[k], depth = 0.15 + st2[2] * 0.35;
+    const sy = ((st2[1] * Hpx - camY * sc * depth) % Hpx + Hpx) % Hpx;
+    const sx = ((st2[0] * Wpx - camX * sc * depth) % Wpx + Wpx) % Wpx;
+    const tw = 0.5 + 0.5 * Math.sin(t * (1 + st2[2] * 3) + k);
+    ctx.fillStyle = rgba(255, 255, 255, ((40 + 150 * st2[2] * tw) * boost) / 255);
+    circle(sx, sy, (0.6 + st2[2]) * 0.7);
+  }
+  if (neb > 0.01) {
+    const rg = ctx.createRadialGradient(Wpx * 0.7, Hpx * 0.3, 0, Wpx * 0.7, Hpx * 0.3, Wpx * 0.6);
+    rg.addColorStop(0, rgba(140, 60, 200, 0.26 * neb)); rg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = rg; ctx.fillRect(0, 0, Wpx, Hpx);
+    const rg2 = ctx.createRadialGradient(Wpx * 0.2, Hpx * 0.7, 0, Wpx * 0.2, Hpx * 0.7, Wpx * 0.45);
+    rg2.addColorStop(0, rgba(60, 120, 220, 0.16 * neb)); rg2.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = rg2; ctx.fillRect(0, 0, Wpx, Hpx);
+  }
+  if (limb > 0.01) {   // the curve of the world far below
+    const R0 = Wpx * 1.6, cy = Hpx + R0 - Hpx * 0.12;
+    const lg = ctx.createRadialGradient(Wpx / 2, cy, R0 * 0.96, Wpx / 2, cy, R0 * 1.06);
+    lg.addColorStop(0, rgba(40, 110, 200, 0.55 * limb)); lg.addColorStop(0.45, rgba(110, 190, 255, 0.35 * limb)); lg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = lg; ctx.fillRect(0, Hpx * 0.6, Wpx, Hpx * 0.4);
+  }
   if (aur > 0.01) {
     ctx.lineCap = "round";
     for (let k = 0; k < 3; k++) {
@@ -889,24 +981,122 @@ function drawSky() {
       ctx.beginPath(); ctx.moveTo(0, base);
       for (let px = 0; px <= Wpx; px += 12) ctx.lineTo(px, base + Math.sin(px / Wpx * 6 + t * (0.4 + k * 0.15) + k) * 30);
       ctx.lineWidth = 26 - k * 6;
-      ctx.strokeStyle = k === 1 ? rgba(190, 110, 255, 0.16 * aur) : rgba(90, 255, 170, 0.18 * aur);
+      ctx.strokeStyle = k === 1 ? rgba(190, 110, 255, 0.18 * aur) : rgba(90, 255, 170, 0.2 * aur);
       ctx.stroke();
     }
   }
-  const neb = smooth(700, 1000, m);
-  if (neb > 0.01) {
-    const rg = ctx.createRadialGradient(Wpx * 0.7, Hpx * 0.3, 0, Wpx * 0.7, Hpx * 0.3, Wpx * 0.6);
-    rg.addColorStop(0, rgba(140, 60, 200, 0.24 * neb)); rg.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = rg; ctx.fillRect(0, 0, Wpx, Hpx);
+  if (cloud > 0.01) for (const c of CLOUDS) {
+    const cy = ((c.y * Hpx * 1.4 - camY * sc * c.d) % (Hpx * 1.4) + Hpx * 1.4) % (Hpx * 1.4) - Hpx * 0.2;
+    const cx = ((c.x * Wpx * 1.3 - camX * sc * c.d + t * 6 * (c.d * 10)) % (Wpx * 1.3) + Wpx * 1.3) % (Wpx * 1.3) - Wpx * 0.15, r = c.r * Wpx;
+    // one path per cloud, filled once, so the puffs don't double up where they overlap
+    ctx.fillStyle = rgba(255, 255, 255, (c.d > 0.1 ? 0.24 : 0.14) * cloud);
+    ctx.beginPath();
+    for (const [ox, oy, rr] of [[0, 0, 1], [0.9, 0.2, 0.75], [-0.9, 0.25, 0.7], [0.2, -0.45, 0.7], [-0.35, -0.3, 0.6]]) { ctx.moveTo(cx + ox * r + rr * r, cy + oy * r); ctx.arc(cx + ox * r, cy + oy * r, rr * r, 0, 6.2832); }
+    ctx.fill("nonzero");
   }
-  const boost = 0.5 + 0.5 * smooth(100, 600, m);
-  for (let k = 0; k < 200; k++) {
-    const s = stars[k], depth = 0.15 + s[2] * 0.35;
-    const sy = ((s[1] * Hpx - camY * sc * depth) % Hpx + Hpx) % Hpx;
-    const sx = ((s[0] * Wpx - camX * sc * depth) % Wpx + Wpx) % Wpx;
-    const tw = 0.5 + 0.5 * Math.sin(t * (1 + s[2] * 3) + k);
-    ctx.fillStyle = rgba(255, 255, 255, ((40 + 150 * s[2] * tw) * boost) / 255);
-    circle(sx, sy, (0.6 + s[2]) * 0.7);
+  drawDecor();
+  if (storm > 0.01) {
+    // heavy clouds across the top, sheets of lightning, rain
+    ctx.fillStyle = rgba(30, 28, 44, 0.6 * storm); ctx.beginPath();
+    for (let k = 0; k < 7; k++) {
+      const cx = ((k * 0.19 + t * 0.004) % 1.2) * Wpx * 1.1 - Wpx * 0.1, cy = Hpx * (0.04 + (k % 3) * 0.05), r = Wpx * (0.18 + (k % 2) * 0.06);
+      ctx.moveTo(cx + r, cy); ctx.arc(cx, cy, r, 0, 6.2832);
+    }
+    ctx.fill("nonzero");
+    if (st !== "PAUSE" && Math.random() < 0.004) flashA = Math.max(flashA, 0.18 * storm);
+    ctx.lineWidth = 1; ctx.strokeStyle = rgba(170, 190, 230, 0.28 * storm);
+    ctx.beginPath();
+    for (const r of RAIN) {
+      const rx = ((r[0] * Wpx - t * 60 * r[2]) % Wpx + Wpx) % Wpx, ry = ((r[1] * Hpx + t * 520 * r[2]) % Hpx + Hpx) % Hpx;
+      ctx.moveTo(rx, ry); ctx.lineTo(rx - 4, ry + 14);
+    }
+    ctx.stroke();
+  }
+}
+
+// ------------------------------------------------------------ background life
+// birds and a balloon low down, jets in the thin air, satellites, UFOs, asteroids and comets in space
+function spawnDecor(m) {
+  const z = zoneAt(m), left = Math.random() < 0.5, dir = left ? 1 : -1, x0 = left ? -60 : Wpx + 60;
+  const y0 = Hpx * (0.1 + Math.random() * 0.55);
+  const pools = [["birds", "birds", "birds"], ["birds", "balloon", "birds"], [], ["jet", "birds"], ["satellite", "ufo", "jet"], ["asteroid", "asteroid", "comet", "ufo", "satellite"]];
+  const pool = pools[z]; if (!pool.length) return;
+  const k = pool[Math.floor(Math.random() * pool.length)];
+  const d = { k, x: x0, y: y0, vx: dir, vy: 0, ph: Math.random() * 6.28, rot: 0, vr: 0, s: 1 };
+  if (k === "birds") { d.vx = dir * (40 + Math.random() * 25); d.n = 3 + Math.floor(Math.random() * 5); d.s = 0.8 + Math.random() * 0.5; }
+  else if (k === "balloon") { d.vx = dir * 9; d.s = 0.9 + Math.random() * 0.4; d.hue = Math.floor(Math.random() * 360); }
+  else if (k === "jet") { d.vx = dir * 110; d.y = Hpx * (0.08 + Math.random() * 0.3); }
+  else if (k === "satellite") { d.vx = dir * 16; d.vr = (Math.random() - 0.5) * 0.6; }
+  else if (k === "ufo") { d.vx = dir * 55; d.s = 0.9 + Math.random() * 0.4; }
+  else if (k === "asteroid") {
+    d.vx = dir * (25 + Math.random() * 35); d.vy = (Math.random() - 0.3) * 18; d.vr = (Math.random() - 0.5) * 1.6; d.s = 8 + Math.random() * 14;
+    d.pts = Array.from({ length: 9 }, () => 0.7 + Math.random() * 0.35);
+  } else if (k === "comet") { d.vx = dir * 160; d.vy = 40 + Math.random() * 40; d.y = Hpx * Math.random() * 0.3; }
+  decor.push(d);
+}
+function updateDecor(dt) {
+  const m = -camY / UPM;
+  // distant things drift a little as you climb past them
+  const dc = Math.max(-30, Math.min(30, (camY - lastDecorCam) * sc * 0.06)); lastDecorCam = camY;
+  for (const d of decor) { d.x += d.vx * dt; d.y += d.vy * dt - dc; d.rot += d.vr * dt; d.ph += dt; }
+  decor = decor.filter(d => d.x > -160 && d.x < Wpx + 160 && d.y > -120 && d.y < Hpx + 120);
+  if ((decorT -= dt) <= 0) { decorT = 6 + Math.random() * 9; if (decor.length < 3) spawnDecor(m); }
+}
+function drawDecor() {
+  for (const d of decor) {
+    if (d.k === "birds") {
+      ctx.strokeStyle = "rgba(24,16,34,0.6)"; ctx.lineWidth = 1.6; ctx.lineCap = "round";
+      for (let i = 0; i < d.n; i++) {
+        const bx = d.x - Math.sign(d.vx) * (i * 16 * d.s), by = d.y + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 9 * d.s + Math.sin(d.ph * 2 + i) * 2;
+        const w = 7 * d.s, fl = Math.sin(d.ph * 11 + i * 1.7) * 4 * d.s;
+        ctx.beginPath(); ctx.moveTo(bx - w, by - fl); ctx.quadraticCurveTo(bx - w * 0.4, by - 3 * d.s, bx, by); ctx.quadraticCurveTo(bx + w * 0.4, by - 3 * d.s, bx + w, by - fl); ctx.stroke();
+      }
+    } else if (d.k === "balloon") {
+      const s = d.s * 14, by = d.y + Math.sin(d.ph * 0.8) * 4;
+      ctx.strokeStyle = "rgba(60,40,30,0.6)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(d.x - s * 0.5, by + s * 0.8); ctx.lineTo(d.x - s * 0.25, by + s * 1.5); ctx.moveTo(d.x + s * 0.5, by + s * 0.8); ctx.lineTo(d.x + s * 0.25, by + s * 1.5); ctx.stroke();
+      ctx.fillStyle = `hsla(${d.hue},70%,60%,0.75)`; ctx.beginPath(); ctx.ellipse(d.x, by, s * 0.8, s, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = `hsla(${(d.hue + 40) % 360},70%,72%,0.75)`; ctx.beginPath(); ctx.ellipse(d.x, by, s * 0.3, s, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "rgba(120,80,50,0.8)"; ctx.fillRect(d.x - s * 0.25, by + s * 1.5, s * 0.5, s * 0.35);
+    } else if (d.k === "jet") {
+      const dir = Math.sign(d.vx);
+      const tg = ctx.createLinearGradient(d.x, d.y, d.x - dir * 220, d.y);
+      tg.addColorStop(0, "rgba(255,255,255,0.35)"); tg.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.strokeStyle = tg; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.moveTo(d.x - dir * 6, d.y); ctx.lineTo(d.x - dir * 220, d.y); ctx.stroke();
+      ctx.fillStyle = "rgba(220,225,240,0.85)"; ctx.beginPath(); ctx.moveTo(d.x + dir * 7, d.y); ctx.lineTo(d.x - dir * 6, d.y - 2); ctx.lineTo(d.x - dir * 6, d.y + 2); ctx.fill();
+      ctx.fillRect(d.x - 2, d.y - 4, 3, 8);
+    } else if (d.k === "satellite") {
+      ctx.save(); ctx.translate(d.x, d.y); ctx.rotate(d.rot);
+      ctx.fillStyle = "rgba(70,110,190,0.85)"; ctx.fillRect(-20, -4, 13, 8); ctx.fillRect(7, -4, 13, 8);
+      ctx.strokeStyle = "rgba(160,190,240,0.5)"; ctx.lineWidth = 0.8; ctx.strokeRect(-20, -4, 13, 8); ctx.strokeRect(7, -4, 13, 8);
+      ctx.fillStyle = "rgba(210,200,170,0.95)"; ctx.fillRect(-5, -5, 10, 10);
+      ctx.fillStyle = Math.sin(d.ph * 6) > 0.6 ? "rgba(255,80,80,1)" : "rgba(120,40,40,0.6)"; circle(0, -7, 1.6);
+      ctx.restore();
+    } else if (d.k === "ufo") {
+      const s = d.s, uy = d.y + Math.sin(d.ph * 2.2) * 8;
+      ctx.fillStyle = "rgba(150,240,255,0.55)"; ctx.beginPath(); ctx.ellipse(d.x, uy - 5 * s, 8 * s, 7 * s, 0, Math.PI, 0); ctx.fill();
+      ctx.fillStyle = "rgba(180,185,200,0.9)"; ctx.beginPath(); ctx.ellipse(d.x, uy, 20 * s, 5.5 * s, 0, 0, 7); ctx.fill();
+      for (let i = 0; i < 5; i++) {
+        const on = Math.floor(d.ph * 6 + i) % 5 === 0;
+        ctx.fillStyle = on ? "rgba(255,240,120,1)" : "rgba(255,170,80,0.5)"; circle(d.x + (i - 2) * 7 * s, uy + 1.5 * s, 1.6 * s);
+      }
+      if (Math.sin(d.ph * 0.7) > 0.85) {
+        const bg = ctx.createLinearGradient(0, uy, 0, uy + 70 * s); bg.addColorStop(0, "rgba(170,255,200,0.3)"); bg.addColorStop(1, "rgba(170,255,200,0)");
+        ctx.fillStyle = bg; ctx.beginPath(); ctx.moveTo(d.x - 6 * s, uy + 4 * s); ctx.lineTo(d.x + 6 * s, uy + 4 * s); ctx.lineTo(d.x + 18 * s, uy + 70 * s); ctx.lineTo(d.x - 18 * s, uy + 70 * s); ctx.fill();
+      }
+    } else if (d.k === "asteroid") {
+      ctx.save(); ctx.translate(d.x, d.y); ctx.rotate(d.rot);
+      ctx.beginPath(); d.pts.forEach((r, i) => { const a = i / d.pts.length * 6.283; const px = Math.cos(a) * r * d.s, py = Math.sin(a) * r * d.s; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }); ctx.closePath();
+      ctx.fillStyle = "rgba(120,104,96,0.9)"; ctx.fill(); ctx.strokeStyle = "rgba(60,50,48,0.8)"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = "rgba(80,68,64,0.9)"; circle(d.s * 0.25, -d.s * 0.2, d.s * 0.18); circle(-d.s * 0.3, d.s * 0.25, d.s * 0.12);
+      ctx.restore();
+    } else if (d.k === "comet") {
+      const len = 90, n = Math.hypot(d.vx, d.vy), ux = d.vx / n, uy = d.vy / n;
+      const tg = ctx.createLinearGradient(d.x, d.y, d.x - ux * len, d.y - uy * len);
+      tg.addColorStop(0, "rgba(190,230,255,0.8)"); tg.addColorStop(1, "rgba(190,230,255,0)");
+      ctx.strokeStyle = tg; ctx.lineWidth = 3.5; ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - ux * len, d.y - uy * len); ctx.stroke();
+      ctx.fillStyle = "rgba(240,250,255,1)"; circle(d.x, d.y, 2.6);
+    }
   }
 }
 
@@ -958,12 +1148,29 @@ function drawWorld() {
   for (const a of anchors) {
     if (a.y < top || a.y > bottom || a.broken) continue;
     const axv = ax(a);
-    const col = a.kind === MOVER ? [140, 210, 255] : a.kind === FRAGILE ? [255, 150, 100] : a.kind === BOOST ? [120, 255, 170] : [255, 255, 255];
+    const col = a.kind === MOVER ? [140, 210, 255] : a.kind === FRAGILE ? [255, 150, 100] : a.kind === BOOST ? [120, 255, 170] : a.kind === FADER ? [200, 150, 255] : [255, 255, 255];
     if (a.kind === MOVER) { ctx.lineWidth = 0.25; ctx.strokeStyle = "rgba(140,210,255,0.16)"; line(a.bx - a.amp, a.y, a.bx + a.amp, a.y); }
-    let s = 1.6 + 0.25 * Math.sin(t * 3 + a.y);
+    let s = 1.6 + 0.25 * Math.sin(t * 3 + a.y), al = 1;
     if (a === att && a.kind === FRAGILE) s *= 1 + 0.3 * Math.sin(attT * 40);
-    ctx.fillStyle = rgba(col[0], col[1], col[2], 0.24); circle(axv, a.y, s * 2.4);
-    ctx.fillStyle = rgba(col[0], col[1], col[2], 1); starShape(axv, a.y, s);
+    if (a.kind === FADER) {
+      const fu = fadeU(a);
+      if (fu >= 0.72) {   // gone: a faint dashed outline shows where it will come back
+        ctx.lineWidth = 0.25; ctx.strokeStyle = "rgba(200,150,255,0.25)"; ctx.setLineDash([0.8, 0.8]); circle(axv, a.y, 2.2, false); ctx.setLineDash([]);
+        continue;
+      }
+      if (fu > 0.56) al = Math.sin(t * 40) > 0 ? 1 : 0.3;   // flicker warning
+      else if (fu < 0.06) { al = fu / 0.06; s *= 0.6 + 0.4 * al; }   // fading back in
+    }
+    ctx.fillStyle = rgba(col[0], col[1], col[2], 0.24 * al); circle(axv, a.y, s * 2.4);
+    ctx.fillStyle = rgba(col[0], col[1], col[2], al); starShape(axv, a.y, s);
+    if (strike && strike.a === a) {   // lightning warning: crackling ring and a guide line from the sky
+      const k = strike.t / STRIKE_WARN, on = Math.sin(t * (20 + 30 * k)) > 0;
+      ctx.lineWidth = 0.5; ctx.strokeStyle = rgba(255, 240, 120, on ? 0.95 : 0.4);
+      ctx.beginPath();
+      for (let i = 0; i <= 12; i++) { const an = i / 12 * 6.283, r = 4.6 + (i % 2 ? 1.1 : -0.3) * (0.5 + k); i ? ctx.lineTo(axv + Math.cos(an) * r, a.y + Math.sin(an) * r) : ctx.moveTo(axv + Math.cos(an) * r, a.y + Math.sin(an) * r); }
+      ctx.closePath(); ctx.stroke();
+      ctx.lineWidth = 0.3; ctx.strokeStyle = rgba(255, 240, 160, 0.12 + 0.3 * k); ctx.setLineDash([1.5, 1.5]); line(axv, top, axv, a.y - 5); ctx.setLineDash([]);
+    }
     if (a === tgt) { ctx.lineWidth = 0.4; ctx.strokeStyle = "rgba(255,230,170,0.8)"; circle(axv, a.y, 3.6 + 0.5 * Math.sin(t * 8), false); }
   }
 
@@ -988,6 +1195,19 @@ function drawWorld() {
     }
   }
 
+  if (bolt) {   // the lightning strike itself
+    const k = bolt.life / 0.32;
+    ctx.beginPath(); let bx = bolt.x + Math.sin(bolt.seed) * 6; ctx.moveTo(bx, bolt.top);
+    const n = 9;
+    for (let i = 1; i <= n; i++) {
+      const yy = bolt.top + (bolt.y - bolt.top) * i / n;
+      bx = i === n ? bolt.x : bolt.x + Math.sin(bolt.seed + i * 2.3) * 5 * (1 - i / n) + Math.sin(bolt.seed * 3 + i * 5.1) * 2;
+      ctx.lineTo(bx, yy);
+    }
+    ctx.lineWidth = 2.4; ctx.strokeStyle = rgba(200, 210, 255, 0.35 * k); ctx.stroke();
+    ctx.lineWidth = 0.8; ctx.strokeStyle = rgba(255, 255, 240, k); ctx.stroke();
+  }
+  if (flashA > 0.01) { ctx.fillStyle = rgba(235, 240, 255, flashA); ctx.fillRect(camX - 5, camY - 10, W + 10, Hpx / sc + 20); }
   if (att) {
     const a = ax(att);
     ctx.lineWidth = 0.9; ctx.strokeStyle = rgba(255, 200, 120, ctrl ? 0.35 : 0.21); line(a, att.y, x, y);
@@ -1297,6 +1517,14 @@ function drawScores() {
 
 function drawHud() {
   const pad = 18;
+  if (banner) {   // entering a new altitude zone
+    const z = ZONES[banner.z], age = 4 - banner.life, al = Math.min(1, age / 0.4, banner.life / 0.8);
+    ctx.save(); ctx.globalAlpha *= al;
+    label(z.m + " m", Wpx / 2, Hpx * 0.24, 15, MUTED, true);
+    label(z.name, Wpx / 2, Hpx * 0.24 + 40, 34, WARM, true);
+    if (z.hint) label(z.hint, Wpx / 2, Hpx * 0.24 + 68, 14, INK);
+    ctx.restore();
+  }
   label(meters() + " m", pad, 44, 26, INK, true, "left");
   label(`${ascent ? "Ascent " : ""}${DIFFS[diff].name} · best ${maxReached(diff)} m`, pad, 64, 13, MUTED, false, "left");
   const prx = Wpx - pad - 44;
