@@ -16,10 +16,27 @@
 <style>
 html,body{margin:0;height:100%;background:#0b1e2e;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 canvas{display:block;width:100vw;height:100vh;height:100dvh}
+#nickBox{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(6,4,16,.72);z-index:10;touch-action:auto;-webkit-user-select:text;user-select:text}
+#nickBox form{width:min(340px,88vw);background:#16112c;border:1.5px solid rgba(255,179,71,.45);border-radius:20px;padding:20px;font:15px system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#f6f0e6}
+#nickBox h2{margin:0 0 6px;font-size:21px;color:#ffb347}
+#nickBox p{margin:0 0 12px;color:#b9b0c9;font-size:13px}
+#nickBox input{width:100%;box-sizing:border-box;font:17px system-ui,sans-serif;padding:11px 12px;border-radius:12px;border:1.5px solid #4a3f6b;background:#0e0a20;color:#fff;outline:none}
+#nickBox input:focus{border-color:#ffb347}
+#nickBox .err{color:#ff8f80;min-height:18px;margin:8px 0 0}
+#nickBox .row{display:flex;gap:10px;margin-top:10px}
+#nickBox button{flex:1;font:600 15px system-ui,sans-serif;padding:12px;border-radius:12px;border:0;background:#2c2448;color:#f6f0e6}
+#nickBox button.ok{background:#ffb347;color:#2a1600}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
+<div id="nickBox"><form id="nickForm" autocomplete="off">
+  <h2>Pick a nickname</h2>
+  <p>For the community leaderboard. 2-16 letters, numbers, spaces, dots, dashes or underscores. Keep it friendly.</p>
+  <input id="nickIn" maxlength="16" spellcheck="false" autocapitalize="off" enterkeyhint="done" aria-label="Nickname">
+  <div class="err" id="nickErr"></div>
+  <div class="row"><button type="button" id="nickCancel">Cancel</button><button type="submit" class="ok">Save</button></div>
+</form></div>
 <script>
 "use strict";
 {
@@ -42,7 +59,7 @@ const zoneAt = mm => { let i = 0; while (i < ZONES.length - 1 && mm >= ZONES[i +
 const STRIKE_RATE = [0, 0, 1, 1.15, 1.45, 1.7];   // lightning frequency per zone
 const STRIKE_WARN = 1.3;                           // seconds of warning before a strike
 const FADE_P = 3.6;                                // fading anchor cycle: ~2.6 s visible, 1 s gone
-const VERSION = "3.2-web";
+const VERSION = "3.3-web";
 // slingshot keystone: slow time, pull back with a second finger, release to launch
 const TOP_N = 3;   // community board: each player's best 3 runs
 const MUSIC = { menu: 16 * 16 * 60 / 88 / 4, climb: 16 * 16 * 60 / 112 / 4, danger: 16 * 16 * 60 / 112 / 4 };   // loop lengths: 16 bars each
@@ -311,12 +328,44 @@ async function sb(path, body) {
   return data;
 }
 const NICK_RE = /^[A-Za-z0-9 _.-]{2,16}$/;
-function askNick() {
-  const n = window.prompt("Pick a nickname for the community leaderboard (2-16 letters, numbers, spaces, . _ -):", nickname || "");
-  if (n === null) return false;
-  const v = n.trim();
-  if (!NICK_RE.test(v)) { window.alert("That nickname won't work. Use 2-16 letters, numbers, spaces, dots, dashes or underscores."); return false; }
-  nickname = v; store.set("nick", v); return true;
+// ------------------------------------------------------------ nickname filter
+// Checks the name with common letter swaps undone (0→o, 1→i, 3→e, 4/@→a, 5/$→s, 7→t) and repeated letters squashed,
+// so "f.u.u.c.k" or "5h1t" are caught. Short words that hide inside innocent ones ("ass" in "class") only count as whole words.
+const BAD_PART = ["fuck", "fuk", "fck", "fack", "fvck", "phuck", "phuk", "fcuk", "cunt", "shit", "bitch", "btch", "whore", "slut", "nigr", "niga", "fagot", "faget", "retard", "pusy",
+  "porn", "nazi", "hitler", "kike", "wetback", "trany", "jiz", "twat", "wank", "bastard", "ashole", "ashat", "dildo", "nutsack", "penis",
+  "vagina", "cock" + "sucker", "motherf", "pedo", "rapist", "molest", "heil", "jizm"];
+const BAD_PLAIN = ["nigger", "nigga", "faggot", "kkk"];
+const BAD_WORD = ["ass", "asses", "arse", "dick", "dicks", "cock", "cocks", "cum", "rape", "spic", "chink", "coon", "dyke", "tit", "tits",
+  "boob", "boobs", "anal", "anus", "fag", "fags", "sex", "hoe", "hoes", "nazis", "gook", "jap", "kys"];
+function leet(n) {
+  return n.toLowerCase().replace(/0/g, "o").replace(/[1!|]/g, "i").replace(/3/g, "e").replace(/[4@]/g, "a").replace(/[5$]/g, "s").replace(/7/g, "t").replace(/\+/g, "t").replace(/8/g, "b");
+}
+function nameOk(n) {
+  const l = leet(n || ""), plain = l.replace(/[^a-z]/g, ""), squash = plain.replace(/(.)\1+/g, "$1");
+  if (BAD_PLAIN.some(w => plain.includes(w))) return false;
+  if (BAD_PART.some(w => squash.includes(w) || plain.includes(w))) return false;
+  const words = l.split(/[^a-z]+/).filter(Boolean);
+  return !words.some(w => BAD_WORD.includes(w) || BAD_WORD.includes(w.replace(/(.)\1+/g, "$1")));
+}
+// names from the board pass the same filter; anything that fails shows as "Climber" plus a number
+const shownName = (n, id) => nameOk(n) ? n : "Climber " + (Math.abs(String(id || n).split("").reduce((a, c) => a * 31 + c.charCodeAt(0) | 0, 7)) % 1000);
+
+// in-game name box (browser pop-ups can be blocked inside itch.io's frame)
+if (nickname && !nameOk(nickname)) { nickname = ""; store.set("nick", ""); }   // an old name that fails the filter gets picked again
+function askNick(then) {
+  const box = document.getElementById("nickBox"), inp = document.getElementById("nickIn"), err = document.getElementById("nickErr");
+  inp.value = nickname || ""; err.textContent = ""; box.style.display = "flex";
+  setTimeout(() => inp.focus(), 50);
+  const close = ok => { box.style.display = "none"; form.onsubmit = null; cancel.onclick = null; if (ok && then) then(); };
+  const form = document.getElementById("nickForm"), cancel = document.getElementById("nickCancel");
+  cancel.onclick = () => close(false);
+  form.onsubmit = e => {
+    e.preventDefault();
+    const v = inp.value.trim().replace(/\s+/g, " ");
+    if (!NICK_RE.test(v)) { err.textContent = "Use 2-16 letters, numbers, spaces, dots, dashes or underscores."; return; }
+    if (!nameOk(v)) { err.textContent = "Please pick a friendlier name."; return; }
+    nickname = v; store.set("nick", v); close(true);
+  };
 }
 function sinceFor(rangeIdx) {
   if (rangeIdx === 2) return "-infinity";
@@ -355,7 +404,9 @@ function submitRun(s0, m0, dur, interactive) {
   if (top.length >= TOP_N && s <= Math.min(...top)) { postMsg = `Community: your top ${TOP_N} are ${top.join(", ")}`; postColor = MUTED; return; }
   if (!nickname) {
     if (!interactive) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Tap Post score to join the community board"; postColor = SHARD_C; return; }
-    if (!askNick()) { pendingPost = { s: s0, m: m0, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED; return; }
+    pendingPost = { s: s0, m: m0, dur }; postMsg = "Not posted yet: pick a nickname"; postColor = MUTED;
+    askNick(() => submitRun(s0, m0, dur, true));
+    return;
   }
   postMsg = "Posting to community board…"; postColor = MUTED;
   const ghostB64 = startM === 0 && recN * 4 <= 400000 ? b64FromFloats(rec.slice(0, recN)) : null;
@@ -373,7 +424,7 @@ function raceCommunity(row) {
     if (!r || !r.ghost) { devNote = "That run has no ghost"; return; }
     const data = floatsFromB64(r.ghost);
     pendingGhost = { seed: Number(r.seed) >>> 0, startM: 0, score: row.score, meters: row.meters, data, n: data.length / 4 };
-    raceName = row.nickname; devNote = "";
+    raceName = shownName(row.nickname, row.id); devNote = "";
     ascent = row.mode === "ascent"; diff = row.difficulty; refreshMode();
     startRun();
   }).catch(e => { devNote = "Couldn't download ghost: " + (e.message || e); });
@@ -885,6 +936,7 @@ document.addEventListener("visibilitychange", () => {
   if (Sound.ctx) { if (document.hidden) Sound.ctx.suspend(); else Sound.ctx.resume(); }
 });
 window.addEventListener("keydown", e => {
+  if (document.getElementById("nickBox").style.display === "flex") return;   // typing a name
   if (e.key === "Escape" || e.key === "p") {
     if (st === "PLAY") pause(); else if (st === "PAUSE") go("PLAY");
     else if (st !== "MENU") toMenu();
@@ -1479,7 +1531,7 @@ function drawScores() {
         if (i === commSel) { rrect(lx - 8, ry - 21, rx - lx + 16, rowH - 2, 10); ctx.fillStyle = "rgba(255,179,71,0.18)"; ctx.fill(); }
         const mine = e.nickname === nickname, col = i === 0 ? WARM : mine ? SHARD_C : INK;
         label(String(i + 1), lx, ry, 14, col, i === 0, "left");
-        label(e.nickname + (e.dev_tools ? " (dev)" : ""), lx + 28, ry, 15, col, true, "left");
+        label(shownName(e.nickname, e.id) + (e.dev_tools ? " (dev)" : ""), lx + 28, ry, 15, col, true, "left");
         const tag = (commMode ? "" : (e.mode === "ascent" ? "Asc " : "Cls ")) + (commDiff >= 0 ? "" : DIFFS[e.difficulty].name[0] + " · ");
         label(`${tag}${e.meters} m · ${e.platform === "android" ? "app" : "web"}`, rx - 58, ry, 12, MUTED, false, "right");
         label(String(e.score), rx, ry, 16, col, true, "right");
@@ -1488,7 +1540,7 @@ function drawScores() {
       const sel = comm.list[commSel];
       if (sel) {
         const can = sel.platform === PLATFORM;
-        button(pad * 2, bottomBtns - 52, inner, 44, can ? `Race ${sel.nickname}'s ghost` : "Ghost is from the Android app",
+        button(pad * 2, bottomBtns - 52, inner, 44, can ? `Race ${shownName(sel.nickname, sel.id)}'s ghost` : "Ghost is from the Android app",
           { primary: can, enabled: can, size: 15 }, () => raceCommunity(sel));
       }
     }
